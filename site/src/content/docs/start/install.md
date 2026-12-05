@@ -5,7 +5,28 @@ sidebar:
   order: 2
 ---
 
-## From a release (recommended)
+## With Homebrew (recommended on macOS)
+
+On macOS, or Linux on x86_64, add the Coffer tap and install the formula:
+
+```bash
+brew tap RabinApps/coffer https://github.com/RabinApps/coffer
+brew install RabinApps/coffer/coffer
+```
+
+The formula installs `coffer` and `coffer-memory` from the same release archives
+as the steps below, and Homebrew checks each archive's SHA-256. The tap URL is
+needed because the repository is not named `homebrew-*`.
+
+Update with `brew upgrade coffer`. `coffer update install` refuses on Homebrew
+installs so that Homebrew stays in charge of its files. Homebrew checks only the
+SHA-256. To verify build provenance, run `gh attestation verify` yourself, as
+described in the repository's [SECURITY.md](https://github.com/RabinApps/coffer/blob/main/SECURITY.md#updating).
+
+## From a release
+
+Use these steps if you don't use Homebrew. Linux on arm64 has no published
+archive, so build from source there.
 
 Each [GitHub release](https://github.com/RabinApps/coffer/releases) includes
 prebuilt `coffer` and `coffer-memory` binaries for macOS (Apple silicon and
