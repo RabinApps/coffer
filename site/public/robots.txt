@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://coffer.rabinapps.com/sitemap-index.xml

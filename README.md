@@ -3,6 +3,8 @@
 **A credential broker that lets AI agents use secrets without seeing them, plus
 encrypted memory that holds only references.**
 
+Website and documentation: https://coffer.rabinapps.com
+
 Coffer is two small, local-first services:
 
 - **Coffer** (`:8300`) sits between an agent and

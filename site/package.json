@@ -1,0 +1,23 @@
+{
+  "name": "coffer-site",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "scripts": {
+    "predev": "node scripts/sync.mjs",
+    "dev": "astro dev",
+    "prebuild": "node scripts/sync.mjs",
+    "build": "astro build",
+    "postbuild": "node scripts/hash-inline-scripts.mjs",
+    "preview": "astro preview",
+    "check:links": "node scripts/check-links.mjs",
+    "check:security": "node scripts/check-security.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.2",
+    "astro": "7.4.13"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

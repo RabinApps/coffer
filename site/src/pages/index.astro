@@ -1,0 +1,119 @@
+---
+import '../styles/home.css';
+import { REFERRER } from '../security.mjs';
+
+const repo = 'https://github.com/RabinApps/coffer';
+const version = '0.1.0';
+const target = 'aarch64-apple-darwin';
+const installCmd = [
+  `VERSION=${version}`,
+  `TARGET=${target}   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu`,
+  `BASE=${repo}/releases/download/v\${VERSION}`,
+  `curl -fLO "\${BASE}/coffer-v\${VERSION}-\${TARGET}.tar.gz" && \\`,
+  `curl -fLO "\${BASE}/coffer-v\${VERSION}-\${TARGET}.tar.gz.sha256" && \\`,
+  `{ sha256sum -c "coffer-v\${VERSION}-\${TARGET}.tar.gz.sha256" 2>/dev/null || shasum -a 256 -c "coffer-v\${VERSION}-\${TARGET}.tar.gz.sha256"; } && \\`,
+  `tar -xzf "coffer-v\${VERSION}-\${TARGET}.tar.gz" && \\`,
+  `./coffer-v\${VERSION}-\${TARGET}/coffer --help`,
+].join('\n');
+const features = [
+  {
+    title: 'Agents use secrets without seeing them',
+    body: 'An agent asks Coffer to run a pre-approved action. It gets the result, never the token or password.',
+  },
+  {
+    title: 'Memory that holds references, not values',
+    body: 'Coffer Memory stores which credential to use. Values are encrypted with AES-256-GCM, scoped per agent, and secret-shaped input is rejected.',
+  },
+  {
+    title: 'Fail closed, with audit logs',
+    body: 'If OpenBao is down or returns an error, Coffer refuses the request. Audit logs never contain values.',
+  },
+  {
+    title: 'Built to be inspected',
+    body: 'Small Rust binaries, a README you can read in one sitting, and end-to-end tests for the security rules.',
+  },
+];
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Coffer: credentials for agents, never in the model</title>
+    <meta
+      name="description"
+      content="Coffer is a credential broker and encrypted memory store for AI agents. Agents use secrets without seeing them."
+    />
+    <meta name="referrer" content={REFERRER} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="canonical" href="https://coffer.rabinapps.com/" />
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="/">Coffer</a>
+      <nav aria-label="Primary">
+        <a href="/start/quick-start/">Docs</a>
+        <a href="/reference/configuration/">Reference</a>
+        <a href="/security/policy/">Security</a>
+        <a href="/changelog/">Changelog</a>
+        <a href={repo} rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <p class="eyebrow">Version {version} · MIT licensed</p>
+        <h1>Credentials for agents, never in the model.</h1>
+        <p class="lede">
+          Coffer is a local-first credential broker and encrypted memory store. It sits between an
+          AI agent and OpenBao, runs pre-approved actions, and returns only the result.
+        </p>
+        <div class="actions">
+          <a class="btn primary" href="/start/quick-start/">Quick start</a>
+          <a class="btn" href="/start/install/">Install</a>
+          <a class="btn" href={repo} rel="noopener noreferrer">View source</a>
+        </div>
+      </section>
+
+      <section class="install" aria-labelledby="install-title">
+        <h2 id="install-title">Install a release</h2>
+        <p>
+          Prebuilt binaries for macOS (Apple silicon and Intel) and Linux (x86_64), with SHA-256
+          checksums. Each command depends on the one before it, so a failed check stops the sequence
+          before anything runs.
+        </p>
+        <pre><code>{installCmd}</code></pre>
+      </section>
+
+      <section class="features" aria-labelledby="features-title">
+        <h2 id="features-title">What it does</h2>
+        <ul class="cards">
+          {features.map((f) => (
+            <li class="card">
+              <h3>{f.title}</h3>
+              <p>{f.body}</p>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section class="limits" aria-labelledby="limits-title">
+        <h2 id="limits-title">What it does not do yet</h2>
+        <ul>
+          <li>Transport is not post-quantum TLS. Put a post-quantum-hybrid proxy in front if you expose it.</li>
+          <li>Hybrid key exchange (X25519 + ML-KEM-768) is planned, not built.</li>
+          <li>Coffer is local-first. It assumes a trusted host and a trusted OpenBao. It is not a hosted service.</li>
+        </ul>
+        <p><a href="/security/post-quantum/">Read the post-quantum posture</a></p>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        <a href="/security/policy/">Report a vulnerability</a> ·
+        <a href={`${repo}/blob/main/LICENSE`} rel="noopener noreferrer">MIT license</a> ·
+        <a href="/.well-known/security.txt">security.txt</a>
+      </p>
+    </footer>
+  </body>
+</html>
