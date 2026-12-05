@@ -39,6 +39,17 @@ the secret.
 See [`docs/post-quantum.md`](docs/post-quantum.md) for primitives, limitations,
 and the crypto-agility plan.
 
+## Updating
+
+`coffer update install` replaces the binaries only after the archive matches its
+published SHA-256 and its build provenance verifies with
+`gh attestation verify`. There is no flag to skip either check. Verify a release
+yourself with:
+
+```bash
+gh attestation verify coffer-v<version>-<target>.tar.gz --repo RabinApps/coffer
+```
+
 ## Deployment guidance
 
 - Bind to `127.0.0.1` unless you have a specific reason not to.

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use clap::Parser;
-use coffer::{config, server};
+use clap::{Parser, Subcommand};
+use coffer::{config, server, update};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +25,33 @@ struct Args {
     /// Override the listen address from the config (for example 0.0.0.0:8300).
     #[arg(long, env = "COFFER_LISTEN")]
     listen: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Check for and install newer releases. Runs only when asked.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateAction {
+    /// Report the installed and latest versions. Makes no changes.
+    Check,
+    /// Download, verify, and install a release over the current binaries.
+    Install {
+        /// Install this version instead of the latest (for example 0.2.1).
+        #[arg(long)]
+        version: Option<String>,
+        /// Allow installing a version older than the one running.
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
 }
 
 #[tokio::main]
@@ -37,6 +64,16 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(Command::Update { action }) = args.command {
+        return match action {
+            UpdateAction::Check => update::check().await,
+            UpdateAction::Install {
+                version,
+                allow_downgrade,
+            } => update::install(version.as_deref(), allow_downgrade).await,
+        };
+    }
+
     let config_path = PathBuf::from(shellexpand::tilde(&args.config.to_string_lossy()).to_string());
     let store = Arc::new(config::ConfigStore::new(config_path));
 

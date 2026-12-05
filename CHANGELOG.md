@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `coffer update check` reports the installed and latest releases. It makes no
+  changes.
+- `coffer update install [--version X.Y.Z] [--allow-downgrade]` downloads the
+  archive for this platform, checks it against the published SHA-256, verifies
+  its build provenance with `gh attestation verify`, and then replaces the
+  installed binaries, keeping the previous ones as `*.previous`. Nothing updates
+  or restarts automatically.
+- Release archives carry GitHub build provenance attestations.
+- Dependabot opens weekly, grouped update PRs for Cargo dependencies and
+  GitHub Actions.
+
 ## [0.2.0] - 2026-12-05
 
 Security hardening release. Several changes below are breaking: read the
