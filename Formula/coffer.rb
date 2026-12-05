@@ -5,24 +5,24 @@
 class Coffer < Formula
   desc "Credential broker and encrypted memory store for AI agents"
   homepage "https://github.com/RabinApps/coffer"
-  version "0.2.0"
+  version "0.3.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "c1ce500f982a9ddf5b92cf9652aa3d1496886242be2103af00e827093d107de0"
+      sha256 "015f68fcf81d711d30c97ff08f7473ede54d6973644ba3be5245d5f2b8a91ea0"
     end
     on_intel do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "2816a300808d7330e4c1165cfe51454b8de69f852d93c3ab000c1ecf413025e9"
+      sha256 "67ee1364b0242655158453b0c73b0e33594c6dcca4e6127031e712cb5ea4ab44"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0f5283f01a348cd27aa2c7d83a232f7ebdec926e5aa3a372c80adeec9953e3f4"
+      sha256 "d075e3735f65d7646490f6fc197d2f72539bc3453c60970c2eaa4b854ec9e53b"
     end
   end
 
