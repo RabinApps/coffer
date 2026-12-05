@@ -2,10 +2,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const GENESIS: &str = "genesis";
 
@@ -22,6 +23,13 @@ const GENESIS: &str = "genesis";
 /// Only one process may hold the log open for writing; a second open fails.
 ///
 /// Entries contain names and keys, never values.
+///
+/// Concurrency: every clone shares one `Mutex<Writer>`, and `append` holds it
+/// for the whole append: reading the head, writing and syncing the entry,
+/// updating the anchor, and rolling back on failure. Two appends therefore
+/// never read the same tail, and the chain cannot fork within the process.
+/// The `Writer` is private and only built by `open`, which takes the
+/// cross-process `flock`, so no caller can append without the lock.
 #[derive(Clone)]
 pub struct AuditLog {
     writer: Arc<Mutex<Writer>>,
@@ -67,18 +75,19 @@ impl AuditLog {
             ),
         }
 
-        Ok(Self {
-            writer: Arc::new(Mutex::new(Writer {
-                anchor,
-                head: verified.head,
-                file,
-                poisoned: false,
-            })),
-        })
+        let writer = Arc::new(Mutex::new(Writer {
+            anchor,
+            head: verified.head,
+            file,
+            poisoned: false,
+        }));
+        register(path, &writer);
+        Ok(Self { writer })
     }
 
     /// Append one event. Returns an error if the event is not durable; the
-    /// caller must then refuse the action being recorded.
+    /// caller must then refuse the action being recorded. Concurrent calls
+    /// are serialized by the writer mutex (see the type docs).
     pub async fn append(&self, event: Value) -> Result<()> {
         let writer = self.writer.clone();
         tokio::task::spawn_blocking(move || {
@@ -93,6 +102,9 @@ impl AuditLog {
 }
 
 impl Writer {
+    /// Caller must hold the writer mutex. The head read here is the tail the
+    /// new entry chains from, and the head is advanced only after the entry
+    /// and the anchor are both durable.
     fn write(&mut self, mut event: Value) -> Result<()> {
         if self.poisoned {
             bail!("audit log is inconsistent after a failed write; restart and verify it");
@@ -142,15 +154,19 @@ impl Writer {
 }
 
 /// Check the chain of an audit log file and its anchor, without writing.
+/// Runs under the in-process writer mutex, so it never sees an append that is
+/// half done (a partial line, or a log ahead of its anchor).
 pub fn verify(path: &Path) -> Result<Verified> {
-    let contents = read_contents(path)?;
-    let verified = verify_contents(&contents)?;
-    match read_anchor(&anchor_path(path))? {
-        Some(sealed) if sealed == verified.head => Ok(verified),
-        Some(_) => bail!("log does not match its anchor: it was truncated or altered"),
-        None if verified.entries == 0 => Ok(verified),
-        None => bail!("anchor is missing"),
-    }
+    with_writer_gate(path, || {
+        let contents = read_contents(path)?;
+        let verified = verify_contents(&contents)?;
+        match read_anchor(&anchor_path(path))? {
+            Some(sealed) if sealed == verified.head => Ok(verified),
+            Some(_) => bail!("log does not match its anchor: it was truncated or altered"),
+            None if verified.entries == 0 => Ok(verified),
+            None => bail!("anchor is missing"),
+        }
+    })
 }
 
 /// Write the anchor from the current head of a verified log. Used to bring a
@@ -158,10 +174,51 @@ pub fn verify(path: &Path) -> Result<Verified> {
 /// seal a log whose chain does not verify.
 pub fn seal(path: &Path) -> Result<Verified> {
     let _file = lock_file(path)?;
-    let contents = read_contents(path)?;
-    let verified = verify_contents(&contents)?;
-    write_anchor(&anchor_path(path), &verified.head)?;
-    Ok(verified)
+    with_writer_gate(path, || {
+        let contents = read_contents(path)?;
+        let verified = verify_contents(&contents)?;
+        write_anchor(&anchor_path(path), &verified.head)?;
+        Ok(verified)
+    })
+}
+
+/// Writers open in this process, keyed by canonical log path. `verify` and
+/// `seal` use them to take the same mutex as `append`.
+static WRITERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<Writer>>>>> = OnceLock::new();
+
+fn writers() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<Writer>>>> {
+    WRITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registry_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Record the writer for `path`. Called only after `open` has taken the flock.
+fn register(path: &Path, writer: &Arc<Mutex<Writer>>) {
+    let mut map = writers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(registry_key(path), Arc::downgrade(writer));
+}
+
+/// Run `read` while holding the writer mutex for `path`, if this process has
+/// a writer open for it. A poisoned mutex is still safe to read under, since
+/// reads do not change the writer's state.
+fn with_writer_gate<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let shared = writers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&registry_key(path))
+        .and_then(Weak::upgrade);
+    match shared {
+        Some(writer) => {
+            let _guard = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+            read()
+        }
+        None => read(),
+    }
 }
 
 /// Walk every line, checking that each `prev` matches the running head and
@@ -446,6 +503,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verify(&path).unwrap().entries, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_keep_one_chain() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        let audit = AuditLog::open(&path).unwrap();
+
+        let tasks: Vec<_> = (0..64)
+            .map(|index| {
+                let audit = audit.clone();
+                tokio::spawn(async move {
+                    audit
+                        .append(json!({"event": "save", "index": index}))
+                        .await
+                        .unwrap();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert_eq!(verify(&path).unwrap().entries, 64);
     }
 
     #[test]

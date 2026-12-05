@@ -384,7 +384,9 @@ impl McpServer {
                 } else if !agent.namespaces.is_empty() {
                     return Err(client_error("namespace is required for this agent"));
                 }
-                let memories = self.store.list(&self.agent_name, &filter)?;
+                let page = self.store.search(&self.agent_name, &filter)?;
+                let truncated = page.truncated;
+                let memories = page.records;
                 self.audit
                     .append(json!({
                         "event": if name == "memory_search" { "memory_search" } else { "memory_list" },
@@ -397,7 +399,7 @@ impl McpServer {
                         "status": "ok",
                     }))
                     .await?;
-                Ok(json!({ "count": memories.len(), "memories": memories }))
+                Ok(json!({ "count": memories.len(), "memories": memories, "truncated": truncated }))
             }
             "memory_get" => {
                 let id = required_string(&arguments, "id")?;

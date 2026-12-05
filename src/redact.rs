@@ -30,13 +30,25 @@ fn value_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Refuses KV data whose values are too short to redact reliably. Short values
-/// match inside unrelated output, so they are rejected rather than used. Every
-/// scalar is checked, including numbers and booleans, which are echoed as text.
-/// Arrays and objects are not checked, so an empty `tags: []` does not refuse
-/// the whole record. Their JSON text is still redacted in full by `Redactor`.
-pub fn check_fields(fields: &BTreeMap<String, Value>) -> Result<(), String> {
+/// Refuses a secret whose value in a field the action uses is too short to
+/// redact reliably. Short values match inside unrelated output, so they are
+/// rejected rather than used. Only the fields in `used` are checked: the set of
+/// KV fields the selected action's templates read (see
+/// `actions::exposed_fields`). A short value in a field the action never reads
+/// cannot reach the action's output, so it does not block the action. Every
+/// field is still redacted from output by `Redactor`.
+///
+/// Scalars are checked, including numbers and booleans, which are echoed as
+/// text. Arrays and objects are not checked, so an empty `tags: []` does not
+/// refuse the action. Their JSON text is still redacted in full by `Redactor`.
+pub fn check_fields(
+    fields: &BTreeMap<String, Value>,
+    used: &BTreeSet<String>,
+) -> Result<(), String> {
     for (name, value) in fields {
+        if !used.contains(name) {
+            continue;
+        }
         if matches!(value, Value::Array(_) | Value::Object(_)) {
             continue;
         }
@@ -184,14 +196,18 @@ mod tests {
         assert_eq!(r.redact("code 42"), "code [REDACTED]");
     }
 
+    fn used(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
     #[test]
     fn check_refuses_short_numeric_and_boolean_fields() {
         let short_number = BTreeMap::from([("pin".to_string(), json!(42))]);
-        assert!(check_fields(&short_number).is_err());
+        assert!(check_fields(&short_number, &used(&["pin"])).is_err());
         let long_number = BTreeMap::from([("pin".to_string(), json!(123456))]);
-        assert!(check_fields(&long_number).is_ok());
+        assert!(check_fields(&long_number, &used(&["pin"])).is_ok());
         let boolean = BTreeMap::from([("flag".to_string(), json!(true))]);
-        assert!(check_fields(&boolean).is_ok());
+        assert!(check_fields(&boolean, &used(&["flag"])).is_ok());
     }
 
     #[test]
@@ -201,9 +217,28 @@ mod tests {
             ("meta".to_string(), json!({})),
             ("list".to_string(), json!(["ab"])),
         ]);
-        assert!(check_fields(&containers).is_ok());
+        assert!(check_fields(&containers, &used(&["tags", "meta", "list"])).is_ok());
         let short_scalar = BTreeMap::from([("pin".to_string(), json!("42"))]);
-        assert!(check_fields(&short_scalar).is_err());
+        assert!(check_fields(&short_scalar, &used(&["pin"])).is_err());
+    }
+
+    #[test]
+    fn check_scopes_to_used_fields() {
+        let fields = BTreeMap::from([
+            ("value".to_string(), json!("correct horse battery staple")),
+            ("pin".to_string(), json!(42)),
+            ("code".to_string(), json!("ab")),
+            ("tags".to_string(), json!(["ab"])),
+        ]);
+        // Unused short numeric and short container values never block.
+        assert!(check_fields(&fields, &used(&["value"])).is_ok());
+        // A used short numeric value blocks, and so does a used short string.
+        assert!(check_fields(&fields, &used(&["value", "pin"])).is_err());
+        assert!(check_fields(&fields, &used(&["code"])).is_err());
+        // A used short container value still does not block.
+        assert!(check_fields(&fields, &used(&["tags"])).is_ok());
+        // Nothing used means nothing is checked.
+        assert!(check_fields(&fields, &BTreeSet::new()).is_ok());
     }
 
     #[test]

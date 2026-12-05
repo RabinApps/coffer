@@ -1,10 +1,12 @@
 use crate::config::ActionSpec;
 use crate::redact::Redactor;
 use crate::render::{ensure_same_origin, render, Encoding};
+use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -54,6 +56,40 @@ fn render_failure(error: anyhow::Error) -> ActionFailure {
 
 fn timeout_of(seconds: f64) -> Result<Duration, ActionFailure> {
     Duration::try_from_secs_f64(seconds).map_err(|_| ActionFailure::failed("timeout"))
+}
+
+/// Same placeholder syntax as `render::render`. Kept here so the field set is
+/// read from exactly the text that rendering will fill.
+static FIELD_PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
+
+/// The KV fields an action's templates read: `{{value}}`, `{{username}}` and
+/// `{{field.NAME}}`. Parameters are agent input, not KV fields, so they are
+/// left out. Only these fields are checked for a too-short value; every field
+/// is still redacted from output.
+pub fn exposed_fields(action: &ActionSpec) -> BTreeSet<String> {
+    let templates: Vec<&String> = match action {
+        ActionSpec::Http {
+            url, headers, body, ..
+        } => std::iter::once(url)
+            .chain(headers.values())
+            .chain(body.iter())
+            .collect(),
+        ActionSpec::Exec { command, stdin, .. } => command.iter().chain(stdin.iter()).collect(),
+    };
+
+    let mut fields = BTreeSet::new();
+    for template in templates {
+        for captures in FIELD_PLACEHOLDER.captures_iter(template) {
+            let key = &captures[1];
+            if let Some(name) = key.strip_prefix("field.") {
+                fields.insert(name.to_string());
+            } else if key == "value" || key == "username" {
+                fields.insert(key.to_string());
+            }
+        }
+    }
+    fields
 }
 
 /// Redacts a raw capture, then cuts it to the output limit.
@@ -441,6 +477,43 @@ mod tests {
         assert!(
             format!("{error:#}").contains("secret placeholder"),
             "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn exposed_fields_come_from_templates_not_params() {
+        let http = ActionSpec::Http {
+            method: "POST".to_string(),
+            url: "https://api.example.com/{{field.account}}/x?k={{param.q}}".to_string(),
+            headers: BTreeMap::from([(
+                "authorization".to_string(),
+                "Bearer {{value}}".to_string(),
+            )]),
+            body: Some(r#"{"user":"{{username}}","n":"{{param.n}}"}"#.to_string()),
+            timeout: 5.0,
+        };
+        assert_eq!(
+            exposed_fields(&http),
+            BTreeSet::from([
+                "account".to_string(),
+                "value".to_string(),
+                "username".to_string(),
+            ])
+        );
+
+        let exec = ActionSpec::Exec {
+            command: vec![
+                "/usr/bin/printf".to_string(),
+                "%s".to_string(),
+                "{{field.pin}}".to_string(),
+            ],
+            stdin: Some("{{ value }}".to_string()),
+            allow_params: false,
+            timeout: 5.0,
+        };
+        assert_eq!(
+            exposed_fields(&exec),
+            BTreeSet::from(["pin".to_string(), "value".to_string()])
         );
     }
 }

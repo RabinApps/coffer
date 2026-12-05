@@ -36,21 +36,16 @@ struct Env {
     key: PathBuf,
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 fn setup() -> Env {
     let dir = TempDir::new().unwrap();
     let key = dir.path().join("memory.key");
     Cipher::generate_key_file(&key, false).unwrap();
     let db = dir.path().join("memory.db");
     let audit = dir.path().join("audit.log");
-    let port = free_port();
     let config = json!({
         "listen": "127.0.0.1",
-        "port": port,
+        // Port 0: the server binds and reports the address it got (see `start`).
+        "port": 0,
         "db_path": db,
         "key_file": key,
         "audit_log": audit,
@@ -95,48 +90,69 @@ impl Server {
     }
 }
 
-/// Writes the port the child will bind into the config file it reads.
-fn set_port(config: &Path, port: u16) {
-    let mut value: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
-    value["port"] = json!(port);
-    std::fs::write(config, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-}
+/// Prefix of the line the server prints on stdout once it has bound port 0.
+const LISTENING_PREFIX: &str = "COFFER_MEMORY_LISTENING ";
 
-/// Starts a child on a port from `free_port`. The port is free only until the
-/// child binds it, so another process may take it first. Then the child exits
-/// and the start is retried on a new port. A foreign server that answers
-/// `/v1/health` before the child exits is not caught here; the child's exit
-/// then shows up as a crash in `Server::alive`.
+/// Starts a child with port 0 and reads the address it actually bound from its
+/// `COFFER_MEMORY_LISTENING <addr>` stdout line. No port is picked in advance,
+/// so no other process can take it first, and only the child's own listener
+/// is health-checked. The rest of stdout is drained so the pipe never blocks.
 #[allow(clippy::zombie_processes)]
 async fn start(env: &Env) -> Server {
     let client = reqwest::Client::new();
-    for _ in 0..5 {
-        let port = free_port();
-        set_port(&env.config, port);
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
-            .arg("--config")
-            .arg(&env.config)
-            .env("RUST_LOG", "error")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coffer-memory");
-        let mut server = Server { child, port };
-        for _ in 0..200 {
-            if !server.alive() {
-                break;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+        .arg("--config")
+        .arg(&env.config)
+        .env("RUST_LOG", "error")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coffer-memory");
+    let stdout = child.stdout.take().expect("piped stdout");
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut sent = false;
+        let mut line = String::new();
+        while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+            if !sent {
+                if let Some(rest) = line.trim_end().strip_prefix(LISTENING_PREFIX) {
+                    let _ = tx.send(rest.to_string());
+                    sent = true;
+                }
             }
-            let healthy = client
-                .get(format!("{}/v1/health", server.base()))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            if healthy && server.alive() {
-                return server;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            line.clear();
         }
+    });
+
+    let reported = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("coffer-memory did not report a listening address");
+    let addr: std::net::SocketAddr = reported
+        .parse()
+        .unwrap_or_else(|_| panic!("bad listening address: {reported}"));
+    assert!(addr.ip().is_loopback(), "server bound {addr}");
+
+    let mut server = Server {
+        child,
+        port: addr.port(),
+    };
+    for _ in 0..200 {
+        if !server.alive() {
+            break;
+        }
+        let healthy = client
+            .get(format!("{}/v1/health", server.base()))
+            .send()
+            .await
+            .map(|response| response.status().is_success())
+            .unwrap_or(false);
+        if healthy && server.alive() {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("coffer-memory did not become healthy");
 }

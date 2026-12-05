@@ -302,10 +302,12 @@ pub async fn list(
         limit,
         offset,
     };
-    let memories = state
+    let page = state
         .store
-        .list(&agent_name, &filter)
+        .search(&agent_name, &filter)
         .map_err(|error| internal("memory list failed", &error))?;
+    let truncated = page.truncated;
+    let memories = page.records;
 
     state
         .audit
@@ -326,6 +328,7 @@ pub async fn list(
         "agent": agent_name,
         "count": memories.len(),
         "memories": memories,
+        "truncated": truncated,
     })))
 }
 

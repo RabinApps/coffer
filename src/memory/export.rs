@@ -26,7 +26,7 @@
 //! payload. Nothing is written to the store until every check has passed.
 
 use super::hpke;
-use super::store::{ListFilter, MemoryRecord, MemoryStore, SaveInput};
+use super::store::{MemoryRecord, MemoryStore, SaveInput};
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -38,7 +38,6 @@ use ml_dsa::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -47,8 +46,6 @@ use zeroize::Zeroizing;
 pub const EXPORT_PREFIX: &str = "coffer:v2:mlkem768-x25519+aes-256-gcm:";
 /// Largest export envelope that is written or read (64 MiB).
 pub const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
-/// Rows requested per page when reading every memory for an agent.
-const PAGE_SIZE: usize = 200;
 const INFO: &[u8] = b"coffer-export-v2";
 const SIG_LABEL: &[u8] = b"coffer-export-v2-sig";
 const SK_PREFIX: &str = "coffer-hpke-sk-v1:";
@@ -365,47 +362,20 @@ fn parse_envelope(raw: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Ok((enc, ct, sig))
 }
 
-/// Reads every live memory for `agent` in pages. The store has no snapshot
-/// read, so the live count is taken before and after the pages. Any row the
-/// store could not read, or any change in the count, fails the read instead
-/// of returning an incomplete list; a change is retried a few times first.
+/// Reads every live memory for `agent` from one consistent snapshot (a single
+/// read transaction). Any row the store could not read fails the read instead
+/// of returning an incomplete list.
 fn list_all_records(store: &MemoryStore, agent: &str) -> Result<Vec<MemoryRecord>> {
-    const ATTEMPTS: usize = 3;
-    for _ in 0..ATTEMPTS {
-        let before = store.count(agent)?;
-        let mut records = Vec::new();
-        let mut skipped = 0usize;
-        let mut offset = 0usize;
-        loop {
-            let (batch, page_skipped) = store.list_with_skips(
-                agent,
-                &ListFilter {
-                    limit: PAGE_SIZE,
-                    offset,
-                    ..Default::default()
-                },
-            )?;
-            skipped += page_skipped;
-            let done = batch.len() < PAGE_SIZE;
-            records.extend(batch);
-            if done {
-                break;
-            }
-            offset += PAGE_SIZE;
-        }
-        let after = store.count(agent)?;
-        if skipped > 0 {
-            bail!(
-                "{skipped} stored memor{} for agent {agent:?} could not be read; \
-                 refusing an incomplete list",
-                if skipped == 1 { "y" } else { "ies" }
-            );
-        }
-        if before == after && before == records.len() as i64 {
-            return Ok(records);
-        }
+    let snapshot = store.snapshot_agent(agent)?;
+    if snapshot.skipped > 0 {
+        bail!(
+            "{skipped} stored memor{plural} for agent {agent:?} could not be read; \
+             refusing an incomplete list",
+            skipped = snapshot.skipped,
+            plural = if snapshot.skipped == 1 { "y" } else { "ies" }
+        );
     }
-    bail!("memories for agent {agent:?} kept changing during the read; try again")
+    Ok(snapshot.records)
 }
 
 /// Reads an export file, refusing anything over `MAX_EXPORT_BYTES`. The read
@@ -430,8 +400,9 @@ fn read_export(path: &Path) -> Result<String> {
 /// Imports an export into `agent`'s scope. The envelope must be sealed to the
 /// recipient secret key and signed by the holder of the sender secret key
 /// behind `sender_public_path`; both checks happen before any record is
-/// written. Each record goes through the normal save path, so the secrets
-/// guard and AAD v2 still apply. A record's remaining lifetime is restored;
+/// written. All records are written in one transaction through
+/// `MemoryStore::save_many`, so the secrets guard, quota and AAD v2 apply to
+/// every record and a failure writes nothing. A record's remaining lifetime is restored;
 /// one that expired in transit is skipped. Returns the number of records
 /// written.
 pub fn import_agent(
@@ -456,18 +427,8 @@ pub fn import_agent(
         bail!("export belongs to agent {:?}, not {agent:?}", payload.agent);
     }
 
-    // Save is an upsert keyed by (namespace, key), so the agent's current
-    // records are snapshotted first. A failed import then undoes exactly what
-    // it wrote: new records are forgotten and overwritten ones are restored.
-    let originals: HashMap<(String, String), MemoryRecord> = list_all_records(store, agent)?
-        .into_iter()
-        .map(|r| ((r.namespace.clone(), r.key.clone()), r))
-        .collect();
-    // (namespace, key, id) for each distinct key written so far.
-    let mut written: Vec<(String, String, String)> = Vec::new();
     let now = Utc::now();
-    let mut count = 0usize;
-
+    let mut inputs = Vec::with_capacity(payload.records.len());
     for record in payload.records {
         let ttl_seconds = match &record.expires_at {
             Some(at) => {
@@ -480,87 +441,22 @@ pub fn import_agent(
             }
             None => None,
         };
-        let input = SaveInput {
+        inputs.push(SaveInput {
             namespace: record.namespace,
             kind: record.kind,
             key: record.key,
             value: record.value,
             tags: record.tags,
             ttl_seconds,
-        };
-        match store.save(agent, &input) {
-            Ok(saved) => {
-                count += 1;
-                let seen = written
-                    .iter()
-                    .any(|(ns, key, _)| *ns == input.namespace && *key == input.key);
-                if !seen {
-                    written.push((input.namespace.clone(), input.key.clone(), saved.id));
-                }
-            }
-            Err(error) => {
-                let failures = roll_back(store, agent, &written, &originals);
-                let error = error.context(format!("import record {:?}", input.key));
-                if failures.is_empty() {
-                    return Err(error.context(format!(
-                        "import aborted; {} earlier record(s) rolled back",
-                        written.len()
-                    )));
-                }
-                bail!(
-                    "{error:#}; rollback incomplete for {} key(s): {}",
-                    failures.len(),
-                    failures.join("; ")
-                );
-            }
-        }
+        });
     }
-    Ok(count)
-}
 
-/// Undoes the writes recorded in `written`, newest first. Keys that existed
-/// before the import are restored from `originals`; keys it created are
-/// forgotten. Returns a description of each undo step that failed.
-fn roll_back(
-    store: &MemoryStore,
-    agent: &str,
-    written: &[(String, String, String)],
-    originals: &HashMap<(String, String), MemoryRecord>,
-) -> Vec<String> {
-    let mut failures = Vec::new();
-    for (namespace, key, id) in written.iter().rev() {
-        let undo = match originals.get(&(namespace.clone(), key.clone())) {
-            Some(prior) => restore(store, agent, prior),
-            None => store.forget(agent, id).map(|_| ()),
-        };
-        if let Err(error) = undo {
-            failures.push(format!("{key:?}: {error:#}"));
-        }
-    }
-    failures
-}
-
-/// Writes a record back exactly as it was, keeping its remaining lifetime.
-fn restore(store: &MemoryStore, agent: &str, prior: &MemoryRecord) -> Result<()> {
-    let ttl_seconds = match &prior.expires_at {
-        Some(at) => {
-            let at = DateTime::parse_from_rfc3339(at).context("parse record expiry")?;
-            Some((at.with_timezone(&Utc) - Utc::now()).num_seconds().max(1))
-        }
-        None => None,
-    };
-    store.save(
-        agent,
-        &SaveInput {
-            namespace: prior.namespace.clone(),
-            kind: prior.kind.clone(),
-            key: prior.key.clone(),
-            value: prior.value.clone(),
-            tags: prior.tags.clone(),
-            ttl_seconds,
-        },
-    )?;
-    Ok(())
+    // One transaction: either every record is written or none is, so a
+    // rejected record leaves the agent's existing memories untouched.
+    let saved = store
+        .save_many(agent, &inputs)
+        .context("import aborted; nothing was written (rolled back)")?;
+    Ok(saved.len())
 }
 
 /// Creates `path` exclusively and writes `contents` to it. Private files are

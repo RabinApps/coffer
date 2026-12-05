@@ -4,10 +4,35 @@ use coffer::memory::{
     self, config::is_loopback, crypto::Cipher, mcp::McpServer, server::MemoryState,
 };
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
+
+/// Printed once on stdout when `serve` binds port 0, followed by the bound
+/// address (for example `COFFER_MEMORY_LISTENING 127.0.0.1:54321`).
+const LISTENING_LINE: &str = "COFFER_MEMORY_LISTENING";
+
+/// Resolves on Ctrl-C or SIGTERM, matching the shutdown of `server::serve`.
+async fn ctrl_c_or_terminate() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
 
 /// Coffer Memory stores non-secret references and context for AI agents.
 ///
@@ -388,7 +413,17 @@ async fn main() -> Result<()> {
                 .transpose()
                 .context("build tls listener")?;
             let state = MemoryState::new(build.config_store, build.store, build.audit);
-            memory::server::serve(addr, state, tls).await
+            if addr.port() != 0 {
+                return memory::server::serve(addr, state, tls).await;
+            }
+            // Port 0 asks the OS for a free port. Bind here and report the
+            // address actually bound, so callers never guess a port.
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind {addr}"))?;
+            println!("{LISTENING_LINE} {}", listener.local_addr()?);
+            std::io::stdout().flush()?;
+            memory::server::serve_listener(listener, state, tls, ctrl_c_or_terminate()).await
         }
         Command::Mcp {
             agent,

@@ -311,7 +311,10 @@ pub async fn use_secret(
             return Err(ApiError::upstream());
         }
     };
-    if let Err(reason) = crate::redact::check_fields(&fields) {
+    // Only the fields this action reads are checked for length. Output is
+    // still redacted for every field.
+    let used = crate::actions::exposed_fields(action);
+    if let Err(reason) = crate::redact::check_fields(&fields, &used) {
         tracing::warn!(%reason, "secret refused");
         audit_or_fail(
             &config,
