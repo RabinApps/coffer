@@ -69,6 +69,26 @@ Coffer provides that layer.
   - Error text is never relayed to the agent (a URL can contain a secret).
   - Audit records contain names and parameter keys, never values.
 
+## Install
+
+Each release on the [GitHub Releases page](https://github.com/RabinApps/coffer/releases)
+includes prebuilt `coffer` and `coffer-memory` binaries for macOS (Apple
+silicon and Intel) and Linux (x86_64), with a SHA-256 checksum for each archive.
+
+```bash
+VERSION=0.1.0
+TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
+BASE=https://github.com/RabinApps/coffer/releases/download/v${VERSION}
+curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz"
+curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz.sha256"
+shasum -a 256 -c "coffer-v${VERSION}-${TARGET}.tar.gz.sha256"
+tar -xzf "coffer-v${VERSION}-${TARGET}.tar.gz"
+./coffer-v${VERSION}-${TARGET}/coffer --help
+```
+
+To build from source instead, see [Quick start](#quick-start) below. Release
+history is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Quick start
 
 ### 1. OpenBao
