@@ -2,8 +2,9 @@ use super::auth::{allows_namespace, authenticate};
 use super::config::{validate_namespace, MemoryConfig, MemoryConfigStore};
 use super::store::{ListFilter, MemoryStore, SaveInput, StoreError};
 use crate::error::ApiError;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -85,6 +86,28 @@ fn error_message(error: &anyhow::Error) -> String {
         .downcast_ref::<StoreError>()
         .map(ToString::to_string)
         .unwrap_or_default()
+}
+
+/// Maps a JSON extractor failure to this server's error shape. The status
+/// axum chose is kept (413, 415, 400 or 422). axum's own message is dropped
+/// because serde quotes the offending value in it, and the value must not be
+/// echoed back or logged.
+fn json_rejection(rejection: JsonRejection) -> ApiError {
+    let status = rejection.status();
+    tracing::debug!(%status, "request body rejected");
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::payload_too_large(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => ApiError {
+            status,
+            code: "unsupported_media_type",
+            detail: Some("content-type must be application/json".to_string()),
+        },
+        _ => ApiError {
+            status,
+            code: "bad_request",
+            detail: Some("request body is not valid JSON for this endpoint".to_string()),
+        },
+    }
 }
 
 /// Rejects a value whose serialized JSON exceeds `max_bytes` with 413.
@@ -184,8 +207,9 @@ pub async fn list(
 pub async fn save(
     State(state): State<MemoryState>,
     headers: HeaderMap,
-    Json(input): Json<SaveInput>,
+    body: Result<Json<SaveInput>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Json(input) = body.map_err(json_rejection)?;
     let (config, agent_name, agent) = require_agent(&state, &headers)?;
     ensure_namespace(&agent, &input.namespace)?;
 
