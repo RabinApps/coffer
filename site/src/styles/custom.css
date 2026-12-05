@@ -1,0 +1,11 @@
+/* Brand overrides on top of Starlight's theme variables. No external fonts. */
+:root {
+  --sl-color-accent-low: #1d3b2f;
+  --sl-color-accent: #2f8f6a;
+  --sl-color-accent-high: #8fe0bd;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #d7f2e6;
+  --sl-color-accent: #1f7a57;
+  --sl-color-accent-high: #0d4a33;
+}
