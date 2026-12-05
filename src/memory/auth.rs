@@ -38,8 +38,19 @@ pub fn authenticate_named<'a>(
     agent_name: &str,
     token: &str,
 ) -> Option<&'a MemoryAgent> {
+    authenticate_digest(config, agent_name, &hash_token(token))
+}
+
+/// Like [`authenticate_named`], but compares against an already computed
+/// token digest. The MCP session keeps only the digest of its startup token
+/// and uses this to re-check the agent against the current config.
+pub fn authenticate_digest<'a>(
+    config: &'a MemoryConfig,
+    agent_name: &str,
+    digest: &str,
+) -> Option<&'a MemoryAgent> {
     let agent = config.agents.get(agent_name)?;
-    if constant_time_eq(&agent.token_hash, &hash_token(token)) {
+    if constant_time_eq(&agent.token_hash, digest) {
         Some(agent)
     } else {
         None
@@ -116,6 +127,14 @@ mod tests {
         assert!(authenticate_named(&config, "alex", "agent-token").is_some());
         assert!(authenticate_named(&config, "alex", "nope").is_none());
         assert!(authenticate_named(&config, "missing", "agent-token").is_none());
+    }
+
+    #[test]
+    fn authenticates_by_digest() {
+        let config = config();
+        assert!(authenticate_digest(&config, "alex", &hash_token("agent-token")).is_some());
+        assert!(authenticate_digest(&config, "alex", &hash_token("rotated")).is_none());
+        assert!(authenticate_digest(&config, "gone", &hash_token("agent-token")).is_none());
     }
 
     #[test]
