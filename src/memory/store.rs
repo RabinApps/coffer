@@ -10,6 +10,27 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// Refusals a caller can map to a specific HTTP status. Everything else is an
+/// internal error and is reported without detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The agent already holds `limit` live memories.
+    QuotaExceeded { limit: i64 },
+    /// The request is well-formed but not acceptable; the message is safe to show.
+    Invalid(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QuotaExceeded { limit } => write!(f, "memory limit reached ({limit} per agent)"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveInput {
@@ -139,7 +160,9 @@ impl MemoryStore {
         )?;
 
         let ttl = match input.ttl_seconds {
-            Some(ttl) if ttl <= 0 => bail!("ttl_seconds must be positive"),
+            Some(ttl) if ttl <= 0 => {
+                return Err(StoreError::Invalid("ttl_seconds must be positive".into()).into())
+            }
             Some(ttl) => Some(ttl),
             None => None,
         };
@@ -179,10 +202,10 @@ impl MemoryStore {
                     )
                     .context("count memories")?;
                 if count >= self.inner.limits.max_memories_per_agent {
-                    bail!(
-                        "memory limit reached ({} per agent)",
-                        self.inner.limits.max_memories_per_agent
-                    );
+                    return Err(StoreError::QuotaExceeded {
+                        limit: self.inner.limits.max_memories_per_agent,
+                    }
+                    .into());
                 }
                 (Uuid::new_v4().to_string(), now.clone(), false)
             }
