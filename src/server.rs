@@ -1,7 +1,7 @@
 use crate::actions::{run_exec, run_http};
 use crate::audit;
 use crate::auth::authenticate;
-use crate::config::{ActionSpec, ConfigStore};
+use crate::config::{ActionSpec, Config, ConfigStore};
 use crate::error::ApiError;
 use crate::openbao::OpenBaoClient;
 use crate::redact::Redactor;
@@ -111,6 +111,15 @@ pub struct UseRequest {
     pub params: BTreeMap<String, Value>,
 }
 
+/// Record an audit event. If the event cannot be written the request is
+/// refused: an action must never run, and no result returned, unlogged.
+async fn audit_or_refuse(config: &Config, event: Value) -> Result<(), ApiError> {
+    audit::append(config, event).await.map_err(|error| {
+        tracing::error!(%error, "audit write failed; refusing request");
+        ApiError::internal()
+    })
+}
+
 pub async fn use_secret(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -122,7 +131,7 @@ pub async fn use_secret(
     let spec = match agent.secrets.get(&request.secret) {
         Some(spec) => spec,
         None => {
-            audit::append(
+            audit_or_refuse(
                 &config,
                 json!({
                     "event": "denied",
@@ -133,7 +142,7 @@ pub async fn use_secret(
                     "status": "denied",
                 }),
             )
-            .await;
+            .await?;
             return Err(ApiError::forbidden("secret not allowed"));
         }
     };
@@ -141,7 +150,7 @@ pub async fn use_secret(
     let action = match spec.actions.get(&request.action) {
         Some(action) => action,
         None => {
-            audit::append(
+            audit_or_refuse(
                 &config,
                 json!({
                     "event": "denied",
@@ -152,42 +161,76 @@ pub async fn use_secret(
                     "status": "denied",
                 }),
             )
-            .await;
+            .await?;
             return Err(ApiError::forbidden("action not allowed"));
         }
     };
 
     let started = Instant::now();
-    let fields = state
-        .openbao
-        .read_secret(&spec.path)
-        .await
-        .map_err(|_| ApiError::upstream())?;
+    let fields = match state.openbao.read_secret(&spec.path).await {
+        Ok(fields) => fields,
+        Err(_) => {
+            audit_or_refuse(
+                &config,
+                json!({
+                    "event": "error",
+                    "agent": agent_name,
+                    "secret": &request.secret,
+                    "action": &request.action,
+                    "reason": "openbao_read",
+                    "status": "error",
+                }),
+            )
+            .await?;
+            return Err(ApiError::upstream());
+        }
+    };
     let redactor = Redactor::from_fields(&fields);
+
+    // Record the attempt before the action runs, so an action is never
+    // performed without a matching audit record.
+    audit_or_refuse(
+        &config,
+        json!({
+            "event": "use",
+            "agent": agent_name,
+            "secret": &request.secret,
+            "action": &request.action,
+            "param_keys": request.params.keys().cloned().collect::<Vec<_>>(),
+            "status": "started",
+        }),
+    )
+    .await?;
 
     let outcome = match action {
         ActionSpec::Http { .. } => {
-            run_http(&state.action_client, action, &fields, &request.params).await
+            run_http(
+                &state.action_client,
+                action,
+                &fields,
+                &request.params,
+                &redactor,
+            )
+            .await
         }
-        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params).await,
+        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
     };
 
     match outcome {
         Ok(mut result) => {
             redactor.redact_value(&mut result);
-            audit::append(
+            audit_or_refuse(
                 &config,
                 json!({
                     "event": "use",
                     "agent": agent_name,
                     "secret": &request.secret,
                     "action": &request.action,
-                    "param_keys": request.params.keys().cloned().collect::<Vec<_>>(),
                     "duration_ms": started.elapsed().as_millis() as u64,
                     "status": "ok",
                 }),
             )
-            .await;
+            .await?;
 
             Ok(Json(json!({
                 "ok": true,
@@ -197,18 +240,19 @@ pub async fn use_secret(
             })))
         }
         Err(failure) => {
-            audit::append(
+            let event = if failure.forbidden { "denied" } else { "error" };
+            audit_or_refuse(
                 &config,
                 json!({
-                    "event": if failure.forbidden { "denied" } else { "error" },
+                    "event": event,
                     "agent": agent_name,
                     "secret": &request.secret,
                     "action": &request.action,
                     "reason": failure.kind,
-                    "status": if failure.forbidden { "denied" } else { "error" },
+                    "status": event,
                 }),
             )
-            .await;
+            .await?;
 
             if failure.forbidden {
                 Err(ApiError::forbidden(failure.kind))
