@@ -473,8 +473,6 @@ The config is in [`trimtest.toml`](trimtest.toml).
 - Server-side session handles so cookies never reach the agent.
 - OpenBao AppRole / OIDC agent authentication.
 - Per-agent rate limits and approval workflows.
-- Hybrid post-quantum key exchange (X25519 + ML-KEM-768) for memory export and
-  optional non-loopback TLS.
 - Semantic recall (`sqlite-vec`) behind the same memory API.
 
 ## Security

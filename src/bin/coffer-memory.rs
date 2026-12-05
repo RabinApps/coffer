@@ -73,6 +73,37 @@ enum Command {
     Check,
     /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
     Migrate,
+    /// Generate a hybrid post-quantum recipient key pair (X25519 + ML-KEM-768).
+    ///
+    /// The secret file is mode 0600. Share only the public file.
+    ExportKeygen {
+        #[arg(long, value_name = "PATH")]
+        secret_out: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        public_out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export one agent's memories, sealed to a recipient public key.
+    Export {
+        #[arg(long)]
+        agent: String,
+        /// Recipient public key from `export-keygen`.
+        #[arg(long, value_name = "PATH")]
+        recipient: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Import a sealed export into one agent's scope.
+    Import {
+        #[arg(long)]
+        agent: String,
+        /// Recipient secret key from `export-keygen`.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        from: PathBuf,
+    },
     /// Inspect or seal the audit log.
     Audit {
         #[command(subcommand)]
@@ -163,6 +194,65 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::ExportKeygen {
+            secret_out,
+            public_out,
+            force,
+        } => {
+            memory::export::generate_recipient_keys(&secret_out, &public_out, force)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "secret_key": secret_out,
+                    "public_key": public_out,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Export {
+            agent,
+            recipient,
+            out,
+        } => {
+            let build = memory::build(&config_path)?;
+            let envelope = memory::export::export_agent(&build.store, &agent, &recipient)?;
+            std::fs::write(&out, envelope)
+                .with_context(|| format!("write export: {}", out.display()))?;
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_export",
+                    "agent": agent,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "ok": true, "agent": agent, "out": out }))?
+            );
+            Ok(())
+        }
+        Command::Import { agent, key, from } => {
+            let build = memory::build(&config_path)?;
+            let written = memory::export::import_agent(&build.store, &agent, &key, &from)?;
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_import",
+                    "agent": agent,
+                    "written": written,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &json!({ "ok": true, "agent": agent, "written": written })
+                )?
+            );
+            Ok(())
+        }
         Command::Audit { action } => {
             // Config only: `build` would refuse a log whose anchor is out of step,
             // and sealing is the way to bring such a log back.
@@ -205,17 +295,27 @@ async fn main() -> Result<()> {
                          true in the memory config to opt in"
                     );
                 }
-                tracing::warn!(
-                    %addr,
-                    "coffer-memory is bound to a non-loopback address; terminate TLS at a \
-                     post-quantum-capable proxy and keep the network private"
-                );
+                if build.config.tls.is_none() {
+                    tracing::warn!(
+                        %addr,
+                        "coffer-memory is bound to a non-loopback address without \"tls\"; \
+                         terminate TLS at a post-quantum-capable proxy and keep the network private"
+                    );
+                }
             } else if !is_loopback(&build.config.listen) {
                 tracing::warn!(%addr, "configured listen host is not loopback");
             }
 
+            // Built before binding so a bad certificate or key fails startup.
+            let tls = build
+                .config
+                .tls
+                .as_ref()
+                .map(memory::tls::server_config)
+                .transpose()
+                .context("build tls listener")?;
             let state = MemoryState::new(build.config_store, build.store, build.audit);
-            memory::server::serve(addr, state).await
+            memory::server::serve(addr, state, tls).await
         }
         Command::Mcp {
             agent,

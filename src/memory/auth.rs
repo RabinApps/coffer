@@ -88,6 +88,7 @@ mod tests {
                 },
             )]),
             allow_remote: false,
+            tls: None,
         }
     }
 

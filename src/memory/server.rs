@@ -6,12 +6,18 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone)]
 pub struct MemoryState {
@@ -19,6 +25,8 @@ pub struct MemoryState {
     pub store: Arc<MemoryStore>,
     pub audit: super::audit::AuditLog,
     pub started: Instant,
+    /// True when the listener serves HTTPS with a hybrid key exchange.
+    pub https: bool,
 }
 
 impl MemoryState {
@@ -32,6 +40,7 @@ impl MemoryState {
             store,
             audit,
             started: Instant::now(),
+            https: false,
         }
     }
 }
@@ -44,10 +53,12 @@ pub async fn health(State(state): State<MemoryState>) -> Json<Value> {
         "uptime_seconds": state.started.elapsed().as_secs(),
         "crypto": {
             "at_rest": super::crypto::SUITE,
-            "post_quantum": true,
+            "at_rest_security_bits_pq": 128,
+            "transport": if state.https { "https-hybrid" } else { "http" },
+            "export_kem": "mlkem768-x25519",
             "token_hash": "sha-512/256",
             "audit_chain": "sha-512",
-            "note": "AES-256 retains 128-bit security under Grover; suites are versioned for a future ML-KEM hybrid."
+            "note": "At-rest AES-256 retains 128-bit security under Grover. Transport is plaintext HTTP and is not post-quantum TLS; terminate TLS at a hybrid-PQ proxy. Memory exports are sealed with HPKE (X25519 + ML-KEM-768); the export KEM is a hybrid, not audited."
         }
     }))
 }
@@ -326,19 +337,97 @@ pub struct ListParams {
     pub offset: Option<usize>,
 }
 
-pub async fn serve(addr: SocketAddr, state: MemoryState) -> anyhow::Result<()> {
-    let app = Router::new()
+fn router(state: MemoryState) -> Router {
+    Router::new()
         .route("/v1/health", get(health))
         .route("/v1/memories", get(list).post(save))
         .route("/v1/memories/{id}", get(get_one).delete(forget))
         .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(state);
+        .with_state(state)
+}
 
+/// Binds `addr` and serves until a shutdown signal. With `tls`, every
+/// connection is a TLS 1.3 session; without it, plain HTTP.
+pub async fn serve(
+    addr: SocketAddr,
+    state: MemoryState,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "coffer-memory listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    serve_listener(listener, state, tls, shutdown_signal()).await
+}
+
+/// Serves on an already-bound listener until `shutdown` resolves. Split out
+/// from `serve` so tests can bind an ephemeral port.
+pub async fn serve_listener(
+    listener: TcpListener,
+    mut state: MemoryState,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    state.https = tls.is_some();
+    let app = router(state);
+
+    match tls {
+        None => {
+            tracing::info!(%addr, "coffer-memory listening (http)");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await?;
+        }
+        Some(config) => {
+            tracing::info!(%addr, "coffer-memory listening (https, tls 1.3 hybrid)");
+            serve_tls(listener, TlsAcceptor::from(config), app, shutdown).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn serve_tls(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "accept failed");
+                        continue;
+                    }
+                };
+                // The handshake runs in the task so a slow client cannot stall accepts.
+                let acceptor = acceptor.clone();
+                let service = TowerToHyperService::new(app.clone());
+                let watcher = graceful.watcher();
+                tokio::spawn(async move {
+                    let stream = match acceptor.accept(stream).await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::debug!(%peer, %error, "tls handshake failed");
+                            return;
+                        }
+                    };
+                    let builder = ConnBuilder::new(TokioExecutor::new());
+                    let connection = builder
+                        .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                        .into_owned();
+                    if let Err(error) = watcher.watch(connection).await {
+                        tracing::debug!(%peer, %error, "connection closed with error");
+                    }
+                });
+            }
+        }
+    }
+    tracing::info!("coffer-memory shutting down; draining connections");
+    graceful.shutdown().await;
     Ok(())
 }
 
