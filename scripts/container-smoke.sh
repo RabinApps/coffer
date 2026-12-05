@@ -127,8 +127,10 @@ wait_for "http://127.0.0.1:${MEMORY_PORT}/v1/health"
 
 health="$(curl -fsS "http://127.0.0.1:${MEMORY_PORT}/v1/health")"
 echo "$health"
-echo "$health" | grep -q '"post_quantum":true'
 echo "$health" | grep -q '"at_rest":"aes-256-gcm"'
+echo "$health" | grep -q '"at_rest_security_bits_pq":128'
+echo "$health" | grep -q '"transport":"http"'
+echo "$health" | grep -q '"export_kem":"mlkem768-x25519"'
 
 code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${MEMORY_PORT}/v1/memories")"
 [ "$code" = "401" ]
