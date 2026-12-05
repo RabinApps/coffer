@@ -1,0 +1,118 @@
+use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+use base64::Engine;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Replaces every textual form of a secret we can reasonably anticipate.
+///
+/// We include raw, percent-encoded, hex, standard base64, URL-safe base64, and
+/// JSON-escaped variants. This is defence in depth: actions should never return
+/// the secret in the first place.
+pub struct Redactor {
+    variants: Vec<String>,
+}
+
+impl Redactor {
+    pub fn from_fields(fields: &BTreeMap<String, Value>) -> Self {
+        let mut variants = BTreeSet::new();
+
+        for value in fields.values() {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+
+            variants.insert(text.to_string());
+            variants.insert(utf8_percent_encode(text, NON_ALPHANUMERIC).to_string());
+            variants.insert(hex::encode(text.as_bytes()));
+            variants.insert(STANDARD.encode(text));
+            variants.insert(URL_SAFE.encode(text));
+
+            if let Ok(json) = serde_json::to_string(text) {
+                if json.len() >= 2 {
+                    variants.insert(json[1..json.len() - 1].to_string());
+                }
+            }
+        }
+
+        let mut variants: Vec<String> = variants
+            .into_iter()
+            .filter(|value| value.chars().count() >= 3)
+            .collect();
+        variants.sort_by_key(|value| std::cmp::Reverse(value.len()));
+
+        Self { variants }
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        let mut output = text.to_string();
+        for variant in &self.variants {
+            if output.contains(variant) {
+                output = output.replace(variant, "[REDACTED]");
+            }
+        }
+        output
+    }
+
+    pub fn redact_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.redact(text),
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_value(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    self.redact_value(item);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn redactor() -> Redactor {
+        Redactor::from_fields(&BTreeMap::from([
+            ("value".to_string(), json!("correct horse battery staple")),
+            ("username".to_string(), json!("alice")),
+        ]))
+    }
+
+    #[test]
+    fn redacts_raw_value() {
+        assert_eq!(
+            redactor().redact("login: correct horse battery staple"),
+            "login: [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_hex_and_base64() {
+        let r = redactor();
+        let hex = hex::encode("correct horse battery staple");
+        let b64 = STANDARD.encode("correct horse battery staple");
+        assert_eq!(r.redact(&hex), "[REDACTED]");
+        assert_eq!(r.redact(&b64), "[REDACTED]");
+    }
+
+    #[test]
+    fn redacts_nested_json() {
+        let mut value = json!({
+            "headers": {"authorization": "Bearer correct horse battery staple"},
+            "list": ["alice", "ok"],
+        });
+        redactor().redact_value(&mut value);
+        assert_eq!(value["headers"]["authorization"], "Bearer [REDACTED]");
+        assert_eq!(value["list"][0], "[REDACTED]");
+        assert_eq!(value["list"][1], "ok");
+    }
+}

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # trimtest compares against the base ref, so the history is required.
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Install trimtest
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/RabinApps/trimtest/v0.1.4/install.sh \
+            | TRIMTEST_VERSION=v0.1.4 sh
+
+      - name: Affected tests (pull request)
+        if: github.event_name == 'pull_request'
+        run: trimtest run --base origin/${{ github.base_ref }} --timeout 900
+
+      - name: Full tests (main and nightly)
+        if: github.event_name != 'pull_request'
+        run: trimtest run --full --timeout 1800
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container
+        run: docker build -t coffer:ci .
+      - name: Container smoke test
+        run: ./scripts/container-smoke.sh docker

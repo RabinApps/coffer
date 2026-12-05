@@ -1,0 +1,7 @@
+/target
+/coffer
+.DS_Store
+.trimtest/
+.trimtest-cache/
+*.log
+config.local.json

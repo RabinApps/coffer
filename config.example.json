@@ -1,0 +1,34 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8300,
+  "openbao_addr": "http://127.0.0.1:8200",
+  "token_file": "/Users/you/.openbao/broker/token",
+  "audit_log": "/Users/you/.openbao/broker/audit.log",
+  "agents": {
+    "hermes": {
+      "token_sha256": "REPLACE_WITH_SHA256_OF_AGENT_TOKEN",
+      "secrets": {
+        "github": {
+          "path": "secret/data/agents/hermes/github",
+          "description": "GitHub API token",
+          "account": "alex@rabinapps.com",
+          "aliases": ["github-work"],
+          "tags": ["git", "api"],
+          "actions": {
+            "whoami": {
+              "type": "http",
+              "method": "GET",
+              "url": "https://api.github.com/user",
+              "headers": {
+                "Authorization": "Bearer {{value}}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "coffer"
+              },
+              "timeout": 30
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8301,
+  "db_path": "/Users/you/.coffer/memory.db",
+  "key_file": "/Users/you/.coffer/memory.key",
+  "audit_log": "/Users/you/.coffer/memory-audit.log",
+  "crypto": {
+    "algorithm": "aes-256-gcm"
+  },
+  "limits": {
+    "max_value_bytes": 65536,
+    "max_memories_per_agent": 10000,
+    "scan_limit": 5000
+  },
+  "allow_remote": false,
+  "agents": {
+    "hermes": {
+      "token_hash": "REPLACE_WITH_SHA512_256_OF_AGENT_TOKEN",
+      "namespaces": ["default", "shared"]
+    }
+  }
+}

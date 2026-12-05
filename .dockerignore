@@ -1,0 +1,6 @@
+target
+.git
+.trimtest
+.trimtest-cache
+*.log
+config.local.json

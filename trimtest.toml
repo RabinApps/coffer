@@ -1,0 +1,14 @@
+#:schema https://trimtest.dev/schema/trimtest.schema.json
+on_unobserved = "full"
+timeout = 900
+total_timeout = 1800
+
+[full_run]
+extra = [
+  "Dockerfile",
+  "config.example.json",
+  "config.memory.example.json",
+  "docs",
+  "scripts",
+  "SECURITY.md",
+]

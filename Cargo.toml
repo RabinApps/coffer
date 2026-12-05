@@ -1,0 +1,44 @@
+[package]
+name = "coffer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A credential broker and encrypted memory store for AI agents"
+license = "MIT"
+repository = "https://github.com/RabinApps/coffer"
+readme = "README.md"
+keywords = ["secrets", "openbao", "vault", "ai-agents", "security"]
+categories = ["command-line-utilities", "web-programming"]
+default-run = "coffer"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+percent-encoding = "2"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shellexpand = "3"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

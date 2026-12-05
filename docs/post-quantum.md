@@ -1,0 +1,109 @@
+# Post-quantum posture
+
+Coffer Memory is designed so that a future cryptographically relevant quantum
+computer does not turn today's stored data into plaintext. This document is
+explicit about what is protected, what is not, and how the design stays
+crypto-agile.
+
+## Short version
+
+| Layer | Primitive | Post-quantum status |
+| --- | --- | --- |
+| Memory values at rest | AES-256-GCM | Safe: 256-bit key, 128-bit effective security under Grover |
+| Value scoping | AES-GCM associated data | Safe: binds agent + namespace + key |
+| Agent token storage | SHA-512/256 of a 256-bit token | Safe: 256-bit preimage margin classically, 128-bit under Grover |
+| Audit integrity | SHA-512 hash chain | Safe: 256-bit collision/preimage margin under Grover |
+| Key file | 32 random bytes, mode `0600` | Safe if the filesystem and backups are protected |
+| HTTP transport | loopback by default | **Not yet PQ TLS**; terminate TLS at a PQ-hybrid proxy |
+| Key sharing / export | not implemented | Planned: X25519 + ML-KEM-768 hybrid |
+
+## Why AES-256 and SHA-512
+
+Shor's algorithm breaks RSA, DSA, ECDSA, and classic Diffie-Hellman. It does not
+break symmetric ciphers or hash functions. Grover's algorithm gives at most a
+quadratic speedup, so a 256-bit key or a 512-bit hash retains roughly 128-bit
+security. That is the standard, practical post-quantum baseline for data at
+rest.
+
+Every value is encrypted with a fresh 96-bit nonce and AES-256-GCM. The
+associated data is:
+
+```text
+<agent>\x1f<namespace>\x1f<key>
+```
+
+Moving a ciphertext to another agent, namespace, or key makes decryption fail.
+Rows that fail authentication are never returned.
+
+## Crypto agility
+
+Each ciphertext carries an explicit, versioned envelope:
+
+```text
+coffer:v1:aes-256-gcm:<nonce>:<ciphertext>
+```
+
+The configuration also names the suite (`crypto.algorithm`). An unsupported
+suite is rejected at startup and at decrypt time, so a future suite can be
+introduced without ambiguity:
+
+```text
+coffer:v2:mlkem768-x25519+aes-256-gcm:...
+```
+
+A v2 hybrid suite would be used for **sharing** memory between machines or
+users, where a key-establishment step is required. For local at-rest
+encryption, a KEM adds nothing: there is no second party and no key transport.
+
+## What "post-quantum compatible" does *not* mean here
+
+- **The database is not quantum-encrypted.** AES-256-GCM is a classical
+  symmetric cipher that quantum computers do not break. That is the point.
+- **The HTTP listener is plaintext on loopback.** Loopback traffic does not
+  cross a network. If you bind a non-loopback address, put it behind a TLS
+  terminator that supports a hybrid key exchange. Cloudflare's edge offers
+  `X25519MLKEM768`; a local `rustls`/`aws-lc-rs` proxy can enable the same
+  group.
+- **The key file is only as protected as the host.** FileVault, `0600`
+  permissions, and encrypted backups matter more than the cipher choice. An
+  attacker who can read the key file and the database can decrypt both.
+- **Audit entries are tamper-evident, not tamper-proof.** The hash chain
+  detects edits and reordering; it cannot stop someone with write access from
+  replacing the whole file.
+
+## Key management
+
+Generate the key once:
+
+```bash
+coffer-memory keygen --out ~/.coffer/memory.key
+```
+
+Operational rules:
+
+1. Keep the key outside the database directory if your backup system uploads
+   the directory wholesale. Losing the key means losing the memories.
+2. Keep `memory.db`, `memory.db-wal`, and the key at mode `0600`; keep the
+   directory at `0700`.
+3. Back up the database and key through an encrypted channel (the same
+   iCloud/age-style job used for the vault is fine).
+4. Rotate agent tokens by replacing `token_hash` in the config. The service
+   reloads on file change; no restart is required.
+5. Do not reuse an agent token across agents. Memory scoping depends on it.
+
+## Roadmap
+
+1. **Hybrid KEM export** — seal a memory export with X25519 + ML-KEM-768 so it
+   can be moved to another machine without sharing the at-rest key.
+2. **Hybrid TLS** — optional `rustls` listener using `X25519MLKEM768` for
+   non-loopback deployments.
+3. **Optional signatures** — ML-DSA (FIPS 204) over audit checkpoints if
+   entries must be verifiable by a third party.
+4. **Key rotation** — re-encrypt with a new key while keeping old envelopes
+   readable during a migration window.
+
+## References
+
+- NIST FIPS 197 (AES), FIPS 203 (ML-KEM), FIPS 204 (ML-DSA)
+- NIST SP 800-208 and the post-quantum FAQ on symmetric security levels
+- IETF `draft-ietf-tls-ecdhe-mlkem` for the hybrid TLS group
