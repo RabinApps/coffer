@@ -42,7 +42,10 @@ impl ActionFailure {
 /// that names a KV field the secret does not have is reported as
 /// `missing_field`, so a renamed or absent field is easy to spot.
 fn render_failure(error: anyhow::Error) -> ActionFailure {
-    if error.to_string().starts_with("missing value for placeholder") {
+    if error
+        .to_string()
+        .starts_with("missing value for placeholder")
+    {
         ActionFailure::failed("missing_field")
     } else {
         ActionFailure::failed("render")
@@ -128,8 +131,8 @@ pub async fn run_http(
 
     // Path and query values are URL-encoded, so a parameter cannot add path
     // segments or query fields beyond the one it fills.
-    let rendered_url = render(url, fields, params, true, true, Encoding::UrlComponent)
-        .map_err(render_failure)?;
+    let rendered_url =
+        render(url, fields, params, true, true, Encoding::UrlComponent).map_err(render_failure)?;
     ensure_same_origin(url, &rendered_url)
         .map_err(|_| ActionFailure::forbidden("url_origin_changed"))?;
 
@@ -139,8 +142,8 @@ pub async fn run_http(
             .map_err(|_| ActionFailure::failed("header_name"))?;
         // Parameters are deliberately not allowed in headers: a caller must
         // not be able to smuggle data into (or out of) an authenticated header.
-        let value = render(value, fields, params, false, true, Encoding::Raw)
-            .map_err(render_failure)?;
+        let value =
+            render(value, fields, params, false, true, Encoding::Raw).map_err(render_failure)?;
         let value =
             HeaderValue::from_str(&value).map_err(|_| ActionFailure::failed("header_value"))?;
         header_map.insert(name, value);

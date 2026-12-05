@@ -53,7 +53,7 @@ BREAKING section and the migration steps before upgrading.
   parameter keys only, never secret or parameter values.
 - Coffer Memory's AAD binds row metadata, so a row whose metadata has been
   edited no longer decrypts.
-- Coffer Memory serialises writers with a single writer lock and caps MCP input
+- Coffer Memory holds an exclusive lock on its audit log so two writers cannot fork the chain, and caps MCP input
   lines.
 
 ### Migration

@@ -71,6 +71,8 @@ enum Command {
     HashToken,
     /// Validate the configuration, key, and database, then exit.
     Check,
+    /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
+    Migrate,
     /// Inspect or seal the audit log.
     Audit {
         #[command(subcommand)]
@@ -131,8 +133,32 @@ async fn main() -> Result<()> {
                     "db_path": build.config.db_path,
                     "key_file": build.config.key_file,
                     "audit_log": build.config.audit_log,
+                    "legacy_memories": build.store.legacy_count()?,
                     "agents": build.config.agents.keys().collect::<Vec<_>>(),
                     "listen": format!("{}:{}", build.config.listen, build.config.port),
+                }))?
+            );
+            Ok(())
+        }
+        Command::Migrate => {
+            let build = memory::build(&config_path)?;
+            let before = build.store.legacy_count()?;
+            let rewritten = build.store.migrate_legacy()?;
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_migrate",
+                    "rewritten": rewritten,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "legacy_before": before,
+                    "rewritten": rewritten,
+                    "legacy_after": build.store.legacy_count()?,
                 }))?
             );
             Ok(())
@@ -159,6 +185,13 @@ async fn main() -> Result<()> {
         }
         Command::Serve { listen } => {
             let build = memory::build(&config_path)?;
+            let legacy = build.store.legacy_count()?;
+            if legacy > 0 {
+                tracing::warn!(
+                    legacy,
+                    "memories sealed under the 0.1.0 AAD are still readable; run `coffer-memory migrate`"
+                );
+            }
             let bind =
                 listen.unwrap_or_else(|| format!("{}:{}", build.config.listen, build.config.port));
             let addr: SocketAddr = bind

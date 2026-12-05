@@ -133,20 +133,23 @@ coffer-memory migrate
 
 The command re-encrypts each value under the current AAD, which binds `id`,
 `agent`, `namespace`, `key`, `kind`, `tags`, `created_at`, and `expires_at`.
-Run it once per database. Back up the database and key first.
+The command is safe to re-run; a second run rewrites nothing. Back up the
+database and key first.
 
 ### Single writer
 
-A running `coffer-memory` holds a single writer lock on its database. A second
-process that tries to write does not share the database; it refuses to start
-instead of risking concurrent writes. Stop the service before running
-`migrate`, `audit seal`, or any other offline command against the same
-database.
+A running `coffer-memory` holds an exclusive lock on its audit log. A second
+process that needs to write the same audit log refuses to start instead of
+forking the hash chain. Because `migrate` and `audit seal` also write the audit
+log, they refuse to run while the service is up. Stop the service before running
+them.
 
 ### Audit log anchor, verify and seal
 
-The audit log is a hash chain with an anchor. The anchor records where the
-chain starts, so truncating or replacing the head of the log is detected.
+The audit log is a hash chain with an anchor. After every write, the anchor
+file (`<audit_log>.head`) records the chain's current head hash. Removing the
+end of the log, or replacing it, no longer matches the anchor, so the service
+refuses to start and `verify` reports the mismatch.
 
 ```bash
 coffer-memory audit verify
