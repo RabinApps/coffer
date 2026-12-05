@@ -1025,13 +1025,10 @@ mod tests {
     }
 
     #[test]
-    fn search_finds_match_beyond_old_scan_window() {
-        let (_dir, store) = store_with_limits(Limits {
-            scan_limit: 10_000,
-            ..Limits::default()
-        });
+    fn search_reports_truncation_beyond_default_scan_limit() {
+        let (_dir, store) = store_with_limits(Limits::default());
         // The target is the oldest row, so it sits past 5,000 newer rows in
-        // the updated_at DESC order.
+        // the updated_at DESC order and lies beyond the default scan_limit.
         let target = store
             .save("alex", &note("needle", "the buried reference"))
             .unwrap();
@@ -1047,9 +1044,38 @@ mod tests {
             limit: 10,
             ..ListFilter::default()
         };
-        let found = store.list("alex", &filter).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, target.id);
+        let page = store.search("alex", &filter).unwrap();
+        // The match is not returned, but the caller is told results may be
+        // incomplete rather than being shown an empty, complete-looking page.
+        assert!(page.records.is_empty());
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn search_finds_match_beyond_default_scan_limit_when_configured() {
+        let (_dir, store) = store_with_limits(Limits {
+            scan_limit: 10_000,
+            ..Limits::default()
+        });
+        let target = store
+            .save("alex", &note("needle", "the buried reference"))
+            .unwrap();
+        execute(
+            &store,
+            "UPDATE memories SET updated_at = '2001-01-01T00:00:00Z' WHERE id = ?1",
+            &target.id,
+        );
+        insert_filler(&store, "alex", 5_100, "2024-06-01T00:00:00Z");
+
+        let filter = ListFilter {
+            query: Some("buried".to_string()),
+            limit: 10,
+            ..ListFilter::default()
+        };
+        let page = store.search("alex", &filter).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].id, target.id);
+        assert!(!page.truncated);
     }
 
     #[test]

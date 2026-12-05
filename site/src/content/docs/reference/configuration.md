@@ -35,6 +35,7 @@ See [`config.memory.example.json`](https://github.com/RabinApps/coffer/blob/main
 | `crypto.algorithm` | Must be `aes-256-gcm`. The suite is versioned in every ciphertext. |
 | `limits.max_value_bytes` | Maximum serialized value size. Default 64 KiB. |
 | `limits.max_memories_per_agent` | Per-agent row cap. Default 10,000. |
+| `limits.scan_limit` | Most rows a text search decrypts per request (1 to 100,000). Default 5,000. A search that reaches the limit returns `truncated: true`; matches beyond it are not returned. Raise it for large stores, at the cost of more decryption work per search. |
 | `agents.<name>.token_hash` | SHA-512/256 digest of the agent's token. |
 | `agents.<name>.namespaces` | Optional allowlist. Empty means all namespaces. |
 | `allow_remote` | Must be `true` to bind a non-loopback address. |

@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `limits.scan_limit` bounds how many rows a text search decrypts (default 5,000). A search that reaches it returns `truncated: true` over HTTP and MCP.
 - `coffer-memory export-keygen`, `export` and `import` move one agent's memories
   to another machine. Exports are sealed with HPKE to a hybrid post-quantum
   recipient key (X25519 + ML-KEM-768, AES-256-GCM), so the at-rest key never
