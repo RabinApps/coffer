@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
 ### Added
 
 - `limits.scan_limit` bounds how many rows a text search decrypts (default 5,000). A search that reaches it returns `truncated: true` over HTTP and MCP.
