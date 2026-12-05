@@ -299,6 +299,18 @@ async fn broker_end_to_end() {
     assert_eq!(status, StatusCode::OK);
     let env = body["result"]["stdout"].as_str().unwrap();
     assert!(!env.contains(SECRET_VALUE));
+    // Redaction would hide a leaked value as "[REDACTED]", so also require the
+    // child environment to contain only the variables the broker sets itself.
+    assert!(
+        !env.contains("[REDACTED]"),
+        "secret reached the child env: {env}"
+    );
+    for line in env.lines() {
+        assert!(
+            line.starts_with("PATH=") || line.starts_with("HOME=") || line.starts_with("LANG="),
+            "unexpected variable in child env: {line}"
+        );
+    }
 
     // HTTP actions substitute the secret into headers, and the response is
     // redacted before it reaches the agent.

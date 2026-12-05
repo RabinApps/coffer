@@ -48,7 +48,7 @@ fn config_caps_are_enforced() {
         port: 8301,
         db_path: "/tmp/memory.db".into(),
         key_file: "/tmp/memory.key".into(),
-        audit_log: None,
+        audit_log: "/tmp/memory-audit.log".into(),
         crypto: Default::default(),
         limits: Limits::default(),
         agents: Default::default(),

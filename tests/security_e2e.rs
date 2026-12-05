@@ -1,4 +1,10 @@
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -55,7 +61,7 @@ async fn start_mock_openbao(fail: bool) -> SocketAddr {
     };
     let app = Router::new()
         .route("/v1/secret/data/agents/test/example", get(kv))
-        .route("/v1/auth/token/renew-self", get(renew_fail))
+        .route("/v1/auth/token/renew-self", post(renew_fail))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -218,4 +224,26 @@ async fn broker_rejects_oversized_body() {
         .unwrap();
     // Axum DefaultBodyLimit returns 413
     assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broker_renew_failure_is_an_error() {
+    // The broker renews its token with POST; the mock must answer that route
+    // so the failure path is the one under test.
+    let mock = start_mock_openbao(false).await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), format!("http://{mock}"), port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/v1/token/renew", broker.base))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_server_error());
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(!body.to_string().contains("openbao-token"));
 }

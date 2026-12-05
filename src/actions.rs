@@ -38,6 +38,17 @@ impl ActionFailure {
     }
 }
 
+/// Maps a render error to a reason the audit log can record. A placeholder
+/// that names a KV field the secret does not have is reported as
+/// `missing_field`, so a renamed or absent field is easy to spot.
+fn render_failure(error: anyhow::Error) -> ActionFailure {
+    if error.to_string().starts_with("missing value for placeholder") {
+        ActionFailure::failed("missing_field")
+    } else {
+        ActionFailure::failed("render")
+    }
+}
+
 fn timeout_of(seconds: f64) -> Result<Duration, ActionFailure> {
     Duration::try_from_secs_f64(seconds).map_err(|_| ActionFailure::failed("timeout"))
 }
@@ -118,7 +129,7 @@ pub async fn run_http(
     // Path and query values are URL-encoded, so a parameter cannot add path
     // segments or query fields beyond the one it fills.
     let rendered_url = render(url, fields, params, true, true, Encoding::UrlComponent)
-        .map_err(|_| ActionFailure::failed("render"))?;
+        .map_err(render_failure)?;
     ensure_same_origin(url, &rendered_url)
         .map_err(|_| ActionFailure::forbidden("url_origin_changed"))?;
 
@@ -129,7 +140,7 @@ pub async fn run_http(
         // Parameters are deliberately not allowed in headers: a caller must
         // not be able to smuggle data into (or out of) an authenticated header.
         let value = render(value, fields, params, false, true, Encoding::Raw)
-            .map_err(|_| ActionFailure::failed("render"))?;
+            .map_err(render_failure)?;
         let value =
             HeaderValue::from_str(&value).map_err(|_| ActionFailure::failed("header_value"))?;
         header_map.insert(name, value);
@@ -140,7 +151,7 @@ pub async fn run_http(
     let body = match body {
         Some(template) => Some(
             render(template, fields, params, true, true, Encoding::JsonString)
-                .map_err(|_| ActionFailure::failed("render"))?,
+                .map_err(render_failure)?,
         ),
         None => None,
     };
@@ -211,12 +222,12 @@ pub async fn run_exec(
         .iter()
         .map(|argument| render(argument, fields, params, *allow_params, true, Encoding::Raw))
         .collect::<anyhow::Result<_>>()
-        .map_err(|_| ActionFailure::failed("render"))?;
+        .map_err(render_failure)?;
 
     let stdin_text = match stdin {
         Some(template) => Some(
             render(template, fields, params, *allow_params, true, Encoding::Raw)
-                .map_err(|_| ActionFailure::failed("render"))?,
+                .map_err(render_failure)?,
         ),
         None => None,
     };
