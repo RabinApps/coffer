@@ -39,11 +39,28 @@ impl ApiError {
         }
     }
 
-    #[allow(dead_code)]
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "bad_request",
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// The request body or value is larger than the configured limit.
+    pub fn payload_too_large() -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "payload_too_large",
+            detail: None,
+        }
+    }
+
+    /// The agent has reached its memory quota (code `memory_limit_reached`).
+    pub fn conflict(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "memory_limit_reached",
             detail: Some(detail.into()),
         }
     }
