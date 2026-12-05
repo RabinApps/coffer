@@ -41,7 +41,7 @@ impl Cipher {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create {}", parent.display()))?;
-                restrict_dir(parent)?;
+                restrict_dir(parent);
             }
         }
 
@@ -58,7 +58,7 @@ impl Cipher {
             .with_context(|| format!("create key file: {}", path.display()))?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
-        restrict_file(path)?;
+        restrict_file(path);
         Ok(())
     }
 
@@ -174,28 +174,36 @@ fn check_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restrict_file(path: &Path) -> Result<()> {
+fn restrict_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 600 {}", path.display()))?;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not chmod 600 the key file; check its permissions"
+            );
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
 }
 
-fn restrict_dir(path: &Path) -> Result<()> {
+fn restrict_dir(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod 700 {}", path.display()))?;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not chmod 700 the key directory; check its permissions"
+            );
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
 }
 
 #[cfg(test)]

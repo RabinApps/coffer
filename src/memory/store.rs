@@ -84,10 +84,11 @@ impl MemoryStore {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create {}", parent.display()))?;
-                restrict_dir(parent)?;
+                restrict_dir(parent);
             }
         }
 
+        ensure_db_file(path)?;
         let conn = Connection::open(path)
             .with_context(|| format!("open memory database: {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -116,7 +117,7 @@ impl MemoryStore {
         )
         .context("migrate memory database")?;
 
-        restrict_file(path)?;
+        restrict_file(path);
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -387,28 +388,59 @@ fn raw_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
     })
 }
 
-fn restrict_file(path: &Path) -> Result<()> {
+/// Create the database with private permissions before SQLite opens it. On a
+/// mounted volume the file may already exist or the directory may be owned by
+/// another user; in either case SQLite's open still works.
+fn ensure_db_file(path: &Path) -> Result<()> {
+    if path.as_os_str() == ":memory:" || path.exists() {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 600 {}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    options
+        .open(path)
+        .with_context(|| format!("create memory database: {}", path.display()))?;
     Ok(())
 }
 
-fn restrict_dir(path: &Path) -> Result<()> {
+/// Tighten permissions when possible. This is defence in depth: a container
+/// volume or shared directory may not be owned by the service user, and a
+/// failed `chmod` must not prevent the service from starting.
+fn restrict_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod 700 {}", path.display()))?;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not chmod 600 the memory database; check its permissions"
+            );
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
+}
+
+fn restrict_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not chmod 700 the memory directory; check its permissions"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]

@@ -16,7 +16,10 @@ RUN mkdir -p src/bin \
     && rm -rf src
 
 COPY src ./src
-RUN cargo build --release --locked
+# Ensure Cargo sees the real sources as newer than the stub build, otherwise it
+# reuses the cached stub artifacts and ships a `fn main() {}` binary.
+RUN find src -type f -exec touch {} + \
+    && cargo build --release --locked
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates \
