@@ -28,7 +28,7 @@ and `shasum` on macOS.
 
 ## From source
 
-You need a recent stable Rust toolchain (1.80 or newer).
+You need a recent stable Rust toolchain (1.89 or newer).
 
 ```bash
 git clone https://github.com/RabinApps/coffer.git

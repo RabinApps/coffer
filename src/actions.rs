@@ -1,10 +1,12 @@
 use crate::config::ActionSpec;
 use crate::redact::Redactor;
 use crate::render::{ensure_same_origin, render, Encoding};
+use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -54,6 +56,40 @@ fn render_failure(error: anyhow::Error) -> ActionFailure {
 
 fn timeout_of(seconds: f64) -> Result<Duration, ActionFailure> {
     Duration::try_from_secs_f64(seconds).map_err(|_| ActionFailure::failed("timeout"))
+}
+
+/// Same placeholder syntax as `render::render`. Kept here so the field set is
+/// read from exactly the text that rendering will fill.
+static FIELD_PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
+
+/// The KV fields an action's templates read: `{{value}}`, `{{username}}` and
+/// `{{field.NAME}}`. Parameters are agent input, not KV fields, so they are
+/// left out. Only these fields are checked for a too-short value; every field
+/// is still redacted from output.
+pub fn exposed_fields(action: &ActionSpec) -> BTreeSet<String> {
+    let templates: Vec<&String> = match action {
+        ActionSpec::Http {
+            url, headers, body, ..
+        } => std::iter::once(url)
+            .chain(headers.values())
+            .chain(body.iter())
+            .collect(),
+        ActionSpec::Exec { command, stdin, .. } => command.iter().chain(stdin.iter()).collect(),
+    };
+
+    let mut fields = BTreeSet::new();
+    for template in templates {
+        for captures in FIELD_PLACEHOLDER.captures_iter(template) {
+            let key = &captures[1];
+            if let Some(name) = key.strip_prefix("field.") {
+                fields.insert(name.to_string());
+            } else if key == "value" || key == "username" {
+                fields.insert(key.to_string());
+            }
+        }
+    }
+    fields
 }
 
 /// Redacts a raw capture, then cuts it to the output limit.
@@ -200,6 +236,36 @@ pub async fn run_http(
     Ok(result)
 }
 
+/// Kills every process in the group led by `pid`. The exec child is spawned as
+/// a group leader, so this reaches its forked descendants. Those descendants
+/// hold the stdout and stderr pipes open, and killing only the child would
+/// leave the request waiting on them.
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    let Some(pid) = pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+        return;
+    };
+    // SAFETY: killpg only sends a signal. If the group has already exited, it
+    // fails with ESRCH, which is harmless here.
+    unsafe {
+        libc::killpg(pid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: Option<u32>) {}
+
+/// Kills an exec action's process group when dropped. The request future is
+/// dropped when a client disconnects, which otherwise leaves the action's
+/// descendants running after its concurrency slot is released.
+struct KillGroupOnDrop(Option<u32>);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        kill_process_group(self.0.take());
+    }
+}
+
 pub async fn run_exec(
     action: &ActionSpec,
     fields: &BTreeMap<String, Value>,
@@ -254,10 +320,18 @@ pub async fn run_exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // The child leads its own process group, so a timeout can kill anything it
+    // forked, not only the child itself.
+    #[cfg(unix)]
+    process.process_group(0);
 
     let mut child = process
         .spawn()
         .map_err(|_| ActionFailure::failed("spawn"))?;
+    let group_id = child.id();
+    // Armed until the timeout future resolves; a cancelled request drops it
+    // while armed and takes the descendants down with the child.
+    let mut group = KillGroupOnDrop(group_id);
     let stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -290,17 +364,22 @@ pub async fn run_exec(
         Ok::<_, std::io::Error>((status, stdout?, stderr?))
     };
 
-    let (status, (stdout_raw, stdout_overflow), (stderr_raw, stderr_overflow)) =
-        match tokio::time::timeout(deadline, run).await {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(_)) => return Err(ActionFailure::failed("exec")),
-            Err(_) => {
-                // Explicit kill: kill_on_drop would also do this, but a timed
-                // out child should be gone before the response is sent.
-                let _ = child.start_kill();
-                return Err(ActionFailure::failed("exec_timeout"));
-            }
-        };
+    let outcome = tokio::time::timeout(deadline, run).await;
+    // The future resolved, so it was not cancelled. Disarm the guard; the
+    // timeout branch below kills the group explicitly.
+    group.0 = None;
+    let (status, (stdout_raw, stdout_overflow), (stderr_raw, stderr_overflow)) = match outcome {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(_)) => return Err(ActionFailure::failed("exec")),
+        Err(_) => {
+            // Explicit kill: kill_on_drop would also do this, but a timed
+            // out child and its descendants should be gone before the
+            // response is sent.
+            kill_process_group(group_id);
+            let _ = child.start_kill();
+            return Err(ActionFailure::failed("exec_timeout"));
+        }
+    };
 
     let (stdout, stdout_cut) = finish_text(&stdout_raw, stdout_overflow, redactor);
     let (stderr, stderr_cut) = finish_text(&stderr_raw, stderr_overflow, redactor);
@@ -311,4 +390,130 @@ pub async fn run_exec(
         "stderr": stderr,
         "truncated": stdout_cut || stderr_cut,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use std::time::Instant;
+
+    /// True while a process with this pid exists and is not a zombie. Signal 0
+    /// alone also succeeds for an unreaped zombie, so the state is read too.
+    #[cfg(unix)]
+    fn process_alive(pid: libc::pid_t) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_forked_grandchild() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 100 & echo $! > '{}'; wait", pid_file.display());
+        let action = ActionSpec::Exec {
+            command: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+            stdin: None,
+            allow_params: false,
+            timeout: 0.5,
+        };
+        let redactor = Redactor::from_fields(&BTreeMap::new());
+
+        let started = Instant::now();
+        let outcome = run_exec(&action, &BTreeMap::new(), &BTreeMap::new(), &redactor).await;
+        assert!(outcome.is_err(), "the action should time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout returned after {:?}",
+            started.elapsed()
+        );
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The group is signalled, then init reaps the orphan. Poll briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!process_alive(pid), "grandchild {pid} survived the timeout");
+    }
+
+    #[test]
+    fn config_with_secret_and_param_in_one_exec_action_fails_to_load() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = json!({
+            "token_file": dir.path().join("token").display().to_string(),
+            "audit_log": dir.path().join("audit.log").display().to_string(),
+            "agents": {
+                "agent": {
+                    "token_sha256": "a".repeat(64),
+                    "secrets": {
+                        "demo": {
+                            "path": "secret/data/agents/agent/demo",
+                            "actions": {
+                                "mix": {
+                                    "type": "exec",
+                                    "command": ["/bin/echo", "{{value}}", "{{param.x}}"],
+                                    "allow_params": true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+
+        let error = ConfigStore::new(path).get().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("secret placeholder"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn exposed_fields_come_from_templates_not_params() {
+        let http = ActionSpec::Http {
+            method: "POST".to_string(),
+            url: "https://api.example.com/{{field.account}}/x?k={{param.q}}".to_string(),
+            headers: BTreeMap::from([(
+                "authorization".to_string(),
+                "Bearer {{value}}".to_string(),
+            )]),
+            body: Some(r#"{"user":"{{username}}","n":"{{param.n}}"}"#.to_string()),
+            timeout: 5.0,
+        };
+        assert_eq!(
+            exposed_fields(&http),
+            BTreeSet::from([
+                "account".to_string(),
+                "value".to_string(),
+                "username".to_string(),
+            ])
+        );
+
+        let exec = ActionSpec::Exec {
+            command: vec![
+                "/usr/bin/printf".to_string(),
+                "%s".to_string(),
+                "{{field.pin}}".to_string(),
+            ],
+            stdin: Some("{{ value }}".to_string()),
+            allow_params: false,
+            timeout: 5.0,
+        };
+        assert_eq!(
+            exposed_fields(&exec),
+            BTreeSet::from(["pin".to_string(), "value".to_string()])
+        );
+    }
 }

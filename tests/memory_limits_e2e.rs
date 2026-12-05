@@ -53,6 +53,7 @@ fn config_caps_are_enforced() {
         limits: Limits::default(),
         agents: Default::default(),
         allow_remote: false,
+        tls: None,
     };
     config.validate().unwrap();
 

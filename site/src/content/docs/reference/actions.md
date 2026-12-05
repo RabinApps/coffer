@@ -51,3 +51,15 @@ Rules:
 
 Prefer `http` actions, or pass the secret on `stdin`. A secret in `argv` is
 visible to other processes running as the same local user.
+
+> **Warning: `{{value}}` in `argv` is exposed through `ps`.** Every argument of
+> a running process is readable by other local users by default. On macOS and
+> most Linux systems, `ps -ww -o args` (and `/proc/<pid>/cmdline` on Linux)
+> shows the substituted secret for as long as the command runs, even though
+> Coffer never returns it. Put any secret placeholder (`{{value}}`,
+> `{{username}}`, `{{field.NAME}}`) on `stdin` or use an `http` action instead.
+> This is a property of the command line, not of Coffer's redaction.
+
+An exec action cannot combine a secret placeholder with a `{{param.NAME}}`
+placeholder, in `command` or `stdin`. Coffer refuses to load such a config,
+because an agent-chosen parameter could sit next to the secret.

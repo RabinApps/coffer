@@ -121,7 +121,10 @@ async fn memory_http_end_to_end() {
         .unwrap();
     assert_eq!(health["service"], "coffer-memory");
     assert_eq!(health["crypto"]["at_rest"], "aes-256-gcm");
-    assert_eq!(health["crypto"]["post_quantum"], true);
+    assert!(health["crypto"].get("post_quantum").is_none());
+    assert_eq!(health["crypto"]["at_rest_security_bits_pq"], 128);
+    assert_eq!(health["crypto"]["transport"], "http");
+    assert_eq!(health["crypto"]["export_kem"], "mlkem768-x25519");
 
     // Authentication is required.
     let unauthorized = client

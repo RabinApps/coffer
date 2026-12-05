@@ -2,7 +2,7 @@
 name = "coffer"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "A credential broker and encrypted memory store for AI agents"
 license = "MIT"
 repository = "https://github.com/RabinApps/coffer"
@@ -20,28 +20,40 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 hex = "0.4"
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
+hkdf = "0.12"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
 percent-encoding = "2"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sha3 = "0.10"
 shellexpand = "3"
 subtle = "2"
 tar = "0.4"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+chacha20poly1305 = "0.10"
 tempfile = "3"
 
 [profile.release]

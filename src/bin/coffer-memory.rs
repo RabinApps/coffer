@@ -4,10 +4,35 @@ use coffer::memory::{
     self, config::is_loopback, crypto::Cipher, mcp::McpServer, server::MemoryState,
 };
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
+
+/// Printed once on stdout when `serve` binds port 0, followed by the bound
+/// address (for example `COFFER_MEMORY_LISTENING 127.0.0.1:54321`).
+const LISTENING_LINE: &str = "COFFER_MEMORY_LISTENING";
+
+/// Resolves on Ctrl-C or SIGTERM, matching the shutdown of `server::serve`.
+async fn ctrl_c_or_terminate() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
 
 /// Coffer Memory stores non-secret references and context for AI agents.
 ///
@@ -73,6 +98,59 @@ enum Command {
     Check,
     /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
     Migrate,
+    /// Generate a recipient key pair (X25519 + ML-KEM-768) and a sender
+    /// signing key pair (ML-DSA-65).
+    ///
+    /// Secret files are mode 0600. Share only the public files: the recipient
+    /// public key goes to exporters, the sender public key goes to importers.
+    ExportKeygen {
+        /// Recipient secret key (decrypts exports). Keep private.
+        #[arg(long, value_name = "PATH")]
+        secret_out: PathBuf,
+        /// Recipient public key (given to the exporting machine).
+        #[arg(long, value_name = "PATH")]
+        public_out: PathBuf,
+        /// Sender signing secret key (signs exports). Keep private.
+        #[arg(long, value_name = "PATH")]
+        sign_secret_out: PathBuf,
+        /// Sender signing public key (given to the importing machine).
+        #[arg(long, value_name = "PATH")]
+        sign_public_out: PathBuf,
+        /// Overwrite existing files. Without it, existing files are refused.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export one agent's memories, sealed to a recipient public key and
+    /// signed with the sender's signing secret key.
+    Export {
+        #[arg(long)]
+        agent: String,
+        /// Recipient public key from `export-keygen --public-out`.
+        #[arg(long, value_name = "PATH")]
+        recipient: PathBuf,
+        /// Sender signing secret key from `export-keygen --sign-secret-out`.
+        #[arg(long, value_name = "PATH")]
+        sign_key: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing file at --out. Refused by default.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import a sealed export into one agent's scope. Refused unless the
+    /// signature verifies under --sender; nothing is written before that.
+    Import {
+        #[arg(long)]
+        agent: String,
+        /// Recipient secret key from `export-keygen --secret-out`.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        /// Sender signing public key from `export-keygen --sign-public-out`.
+        #[arg(long, value_name = "PATH")]
+        sender: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        from: PathBuf,
+    },
     /// Inspect or seal the audit log.
     Audit {
         #[command(subcommand)]
@@ -163,6 +241,116 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::ExportKeygen {
+            secret_out,
+            public_out,
+            sign_secret_out,
+            sign_public_out,
+            force,
+        } => {
+            memory::export::generate_recipient_keys(
+                &secret_out,
+                &public_out,
+                &sign_secret_out,
+                &sign_public_out,
+                force,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "secret_key": secret_out,
+                    "public_key": public_out,
+                    "sign_secret_key": sign_secret_out,
+                    "sign_public_key": sign_public_out,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Export {
+            agent,
+            recipient,
+            sign_key,
+            out,
+            force,
+        } => {
+            let build = memory::build(&config_path)?;
+            let envelope =
+                memory::export::export_agent(&build.store, &agent, &recipient, &sign_key)?;
+            // The export must never replace an input it depends on.
+            let protected: [&Path; 6] = [
+                recipient.as_path(),
+                sign_key.as_path(),
+                config_path.as_path(),
+                build.config.db_path.as_path(),
+                build.config.key_file.as_path(),
+                build.config.audit_log.as_path(),
+            ];
+            memory::export::write_export(&out, &envelope, force, &protected)?;
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_export",
+                    "agent": agent,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "ok": true, "agent": agent, "out": out }))?
+            );
+            Ok(())
+        }
+        Command::Import {
+            agent,
+            key,
+            sender,
+            from,
+        } => {
+            let build = memory::build(&config_path)?;
+            // The attempt is recorded durably before any row is committed. If
+            // that record cannot be written, nothing is imported.
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_import",
+                    "agent": agent,
+                    "status": "started",
+                }))
+                .await?;
+            let written =
+                match memory::export::import_agent(&build.store, &agent, &key, &from, &sender) {
+                    Ok(written) => written,
+                    Err(error) => {
+                        // The started entry stands alone; no success is recorded.
+                        let _ = build
+                            .audit
+                            .append(json!({
+                                "event": "memory_import",
+                                "agent": agent,
+                                "status": "failed",
+                            }))
+                            .await;
+                        return Err(error);
+                    }
+                };
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_import",
+                    "agent": agent,
+                    "written": written,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &json!({ "ok": true, "agent": agent, "written": written })
+                )?
+            );
+            Ok(())
+        }
         Command::Audit { action } => {
             // Config only: `build` would refuse a log whose anchor is out of step,
             // and sealing is the way to bring such a log back.
@@ -205,17 +393,37 @@ async fn main() -> Result<()> {
                          true in the memory config to opt in"
                     );
                 }
-                tracing::warn!(
-                    %addr,
-                    "coffer-memory is bound to a non-loopback address; terminate TLS at a \
-                     post-quantum-capable proxy and keep the network private"
-                );
+                if build.config.tls.is_none() {
+                    tracing::warn!(
+                        %addr,
+                        "coffer-memory is bound to a non-loopback address without \"tls\"; \
+                         terminate TLS at a post-quantum-capable proxy and keep the network private"
+                    );
+                }
             } else if !is_loopback(&build.config.listen) {
                 tracing::warn!(%addr, "configured listen host is not loopback");
             }
 
+            // Built before binding so a bad certificate or key fails startup.
+            let tls = build
+                .config
+                .tls
+                .as_ref()
+                .map(memory::tls::server_config)
+                .transpose()
+                .context("build tls listener")?;
             let state = MemoryState::new(build.config_store, build.store, build.audit);
-            memory::server::serve(addr, state).await
+            if addr.port() != 0 {
+                return memory::server::serve(addr, state, tls).await;
+            }
+            // Port 0 asks the OS for a free port. Bind here and report the
+            // address actually bound, so callers never guess a port.
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind {addr}"))?;
+            println!("{LISTENING_LINE} {}", listener.local_addr()?);
+            std::io::stdout().flush()?;
+            memory::server::serve_listener(listener, state, tls, ctrl_c_or_terminate()).await
         }
         Command::Mcp {
             agent,
@@ -272,9 +480,27 @@ fn read_token_file(path: &std::path::Path) -> Result<String> {
             );
         }
     }
+    // Refuse oversized files before reading any content. The bounded read
+    // below also stops a file whose reported size is wrong.
+    const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+    let len = file.metadata()?.len();
+    if len > MAX_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "token file {} is {len} bytes; a token file may be at most {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
     let mut raw = String::new();
-    file.read_to_string(&mut raw)
+    (&mut file)
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
         .with_context(|| format!("read token file: {}", path.display()))?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "token file {} is larger than {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
     let token = raw.trim_end_matches(['\r', '\n']).to_string();
     if token.is_empty() {
         anyhow::bail!("token file {} is empty", path.display());

@@ -5,8 +5,9 @@ use crate::config::{ActionSpec, ConfigStore};
 use crate::error::ApiError;
 use crate::openbao::OpenBaoClient;
 use crate::redact::Redactor;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::HeaderMap;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -16,6 +17,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+/// Most `/v1/use` requests that may run an action at once. Each one can hold
+/// a child process or an upstream connection for minutes, so further requests
+/// are refused with 503 rather than queued without bound.
+pub const MAX_CONCURRENT_USES: usize = 32;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,6 +30,8 @@ pub struct AppState {
     pub openbao: Arc<OpenBaoClient>,
     pub action_client: reqwest::Client,
     pub started: Instant,
+    /// Slots for running actions; see [`MAX_CONCURRENT_USES`].
+    pub uses: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -39,7 +48,87 @@ impl AppState {
             openbao: Arc::new(openbao),
             action_client,
             started: Instant::now(),
+            uses: Arc::new(Semaphore::new(MAX_CONCURRENT_USES)),
         })
+    }
+}
+
+/// The category of a refused request. The token is never recorded, only
+/// whether it was absent, malformed, or not one the broker knows.
+fn auth_reason(headers: &HeaderMap) -> &'static str {
+    match headers.get(header::AUTHORIZATION) {
+        None => "missing",
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("Bearer "))
+        {
+            Some(token) if !token.is_empty() => "unknown",
+            _ => "malformed",
+        },
+    }
+}
+
+/// Serializes every broker audit append. `audit::append` writes a record's body
+/// and its newline as separate calls, so concurrent appends could interleave
+/// into a corrupt JSON-lines log. Refusals are reachable without a token, so
+/// this lock is needed on every append, not only the refusal path.
+static AUDIT_APPEND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn append_audit(config: &crate::config::Config, event: Value) -> anyhow::Result<()> {
+    let _guard = AUDIT_APPEND.lock().await;
+    audit::append(config, event).await
+}
+
+/// Records a 401 before it is returned, so refused requests appear in the
+/// audit log. A failed write is logged but does not change the answer: the
+/// request is refused either way.
+async fn refuse_unauthenticated(
+    config: &crate::config::Config,
+    route: &'static str,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> ApiError {
+    let event = json!({
+        "event": "refused",
+        "route": route,
+        "reason": auth_reason(headers),
+        "peer": peer.map(|addr| addr.to_string()),
+        "http_status": StatusCode::UNAUTHORIZED.as_u16(),
+        "status": "refused",
+    });
+    if let Err(error) = append_audit(config, event).await {
+        tracing::error!(%error, "audit write failed for refused request");
+    }
+    ApiError::unauthorized()
+}
+
+/// The peer address of a request, when the listener recorded one. Read from
+/// the `ConnectInfo` extension, so a missing value is `None`, not a rejection.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
+
+/// Returned when every action slot is in use. Nothing ran, so nothing is audited.
+fn busy() -> ApiError {
+    ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "busy",
+        detail: Some(format!(
+            "too many concurrent uses (limit {MAX_CONCURRENT_USES}); retry shortly"
+        )),
     }
 }
 
@@ -55,9 +144,12 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
 pub async fn secrets(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
-    let (agent_name, agent) = authenticate(&config, &headers).ok_or_else(ApiError::unauthorized)?;
+    let Some((agent_name, agent)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(&config, "/v1/secrets", &headers, peer.0).await);
+    };
 
     let items: Vec<Value> = agent
         .secrets
@@ -87,9 +179,12 @@ pub async fn secret_meta(
     State(state): State<AppState>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
-    let (_, agent) = authenticate(&config, &headers).ok_or_else(ApiError::unauthorized)?;
+    let Some((_, agent)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(&config, "/v1/secrets/{name}", &headers, peer.0).await);
+    };
     let spec = agent.secrets.get(&name).ok_or_else(ApiError::not_found)?;
 
     Ok(Json(json!({
@@ -119,7 +214,7 @@ fn audit_field(input: &str) -> String {
 
 /// Writes one audit event. A write failure fails the request.
 async fn audit_or_fail(config: &crate::config::Config, event: Value) -> Result<(), ApiError> {
-    audit::append(config, event).await.map_err(|error| {
+    append_audit(config, event).await.map_err(|error| {
         tracing::error!(%error, "audit write failed; request refused");
         ApiError::internal()
     })
@@ -128,10 +223,13 @@ async fn audit_or_fail(config: &crate::config::Config, event: Value) -> Result<(
 pub async fn use_secret(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Json(request): Json<UseRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
-    let (agent_name, agent) = authenticate(&config, &headers).ok_or_else(ApiError::unauthorized)?;
+    let Some((agent_name, agent)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(&config, "/v1/use", &headers, peer.0).await);
+    };
     let secret_field = audit_field(&request.secret);
     let action_field = audit_field(&request.action);
 
@@ -173,6 +271,10 @@ pub async fn use_secret(
         }
     };
 
+    // Take a slot only once the request is known to be allowed, and hold it
+    // until the action finishes. A full pool refuses at once.
+    let _slot = state.uses.clone().try_acquire_owned().map_err(|_| busy())?;
+
     // Record the attempt before anything runs. If it cannot be written, the
     // action does not run.
     let started = Instant::now();
@@ -209,7 +311,10 @@ pub async fn use_secret(
             return Err(ApiError::upstream());
         }
     };
-    if let Err(reason) = crate::redact::check_fields(&fields) {
+    // Only the fields this action reads are checked for length. Output is
+    // still redacted for every field.
+    let used = crate::actions::exposed_fields(action);
+    if let Err(reason) = crate::redact::check_fields(&fields, &used) {
         tracing::warn!(%reason, "secret refused");
         audit_or_fail(
             &config,
@@ -295,9 +400,12 @@ pub async fn use_secret(
 pub async fn renew(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
-    authenticate(&config, &headers).ok_or_else(ApiError::unauthorized)?;
+    if authenticate(&config, &headers).is_none() {
+        return Err(refuse_unauthenticated(&config, "/v1/token/renew", &headers, peer.0).await);
+    }
     state
         .openbao
         .renew_self()
@@ -327,9 +435,12 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "coffer listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -353,5 +464,31 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(value: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn auth_reason_names_the_refusal_category_only() {
+        assert_eq!(auth_reason(&headers_with(None)), "missing");
+        assert_eq!(
+            auth_reason(&headers_with(Some("Basic dXNlcjpwYXNz"))),
+            "malformed"
+        );
+        assert_eq!(auth_reason(&headers_with(Some("Bearer "))), "malformed");
+        assert_eq!(auth_reason(&headers_with(Some("bearer abc"))), "malformed");
+        assert_eq!(auth_reason(&headers_with(Some("Bearer abc123"))), "unknown");
     }
 }

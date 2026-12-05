@@ -199,10 +199,45 @@ impl McpServer {
                     continue;
                 }
             };
+            // Valid JSON that is not an object (a batch array, null, a number,
+            // a string) is an invalid request. Answer it so a client that sent
+            // a batch does not wait forever. Batches are not supported.
+            if !request.is_object() {
+                write_message(
+                    &mut stdout,
+                    error(None, -32600, "invalid request: expected a JSON object"),
+                )
+                .await?;
+                continue;
+            }
 
             let id = request.get("id").cloned();
             let method = request.get("method").and_then(Value::as_str).unwrap_or("");
             let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+            // tools/call is a request. Without an id it cannot be answered, and
+            // a write whose outcome the client can never see is not run.
+            if method == "tools/call" && id.is_none() {
+                tracing::warn!("ignoring tools/call without an id; tool calls must be requests");
+                continue;
+            }
+            // A present id must be a string or an integer. An explicit null is
+            // not a notification, so it is refused here, before any tool runs.
+            if method == "tools/call" {
+                if let Some(value) = &id {
+                    if !(value.is_string() || value.is_i64() || value.is_u64()) {
+                        write_message(
+                            &mut stdout,
+                            error(
+                                None,
+                                -32600,
+                                "invalid request: id must be a string or integer",
+                            ),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            }
             let mut close_session = false;
 
             let response = match method {
@@ -349,7 +384,9 @@ impl McpServer {
                 } else if !agent.namespaces.is_empty() {
                     return Err(client_error("namespace is required for this agent"));
                 }
-                let memories = self.store.list(&self.agent_name, &filter)?;
+                let page = self.store.search(&self.agent_name, &filter)?;
+                let truncated = page.truncated;
+                let memories = page.records;
                 self.audit
                     .append(json!({
                         "event": if name == "memory_search" { "memory_search" } else { "memory_list" },
@@ -362,7 +399,7 @@ impl McpServer {
                         "status": "ok",
                     }))
                     .await?;
-                Ok(json!({ "count": memories.len(), "memories": memories }))
+                Ok(json!({ "count": memories.len(), "memories": memories, "truncated": truncated }))
             }
             "memory_get" => {
                 let id = required_string(&arguments, "id")?;

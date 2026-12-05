@@ -14,8 +14,8 @@ crypto-agile.
 | Agent token storage | SHA-512/256 of a 256-bit token | Safe: 256-bit preimage margin classically, 128-bit under Grover |
 | Audit integrity | SHA-512 hash chain | Safe: 256-bit collision/preimage margin under Grover |
 | Key file | 32 random bytes, mode `0600` | Safe if the filesystem and backups are protected |
-| HTTP transport | loopback by default | **Not yet PQ TLS**; terminate TLS at a PQ-hybrid proxy |
-| Key sharing / export | not implemented | Planned: X25519 + ML-KEM-768 hybrid |
+| HTTP transport | loopback plain HTTP by default | Optional `tls` section serves TLS 1.3 with `X25519MLKEM768`; otherwise terminate TLS at a PQ-hybrid proxy |
+| Key sharing / export | HPKE, `MLKEM768-X25519` + AES-256-GCM (`coffer-memory export` / `import`) | Hybrid, not audited; see below |
 
 ## Why AES-256 and SHA-512
 
@@ -73,6 +73,44 @@ encryption, a KEM adds nothing: there is no second party and no key transport.
   detects edits and reordering; it cannot stop someone with write access from
   replacing the whole file.
 
+## Optional hybrid TLS listener
+
+For a non-loopback deployment the service can terminate TLS itself. Add a
+`tls` section to the memory config:
+
+```json
+"tls": {
+  "cert_file": "/etc/coffer/memory-cert.pem",
+  "key_file": "/etc/coffer/memory-key.pem",
+  "require_pq_group": true
+}
+```
+
+- `cert_file` and `key_file` are PEM files. Both must exist and be readable at
+  load time. The key file must not be readable by group or others (`chmod 600`).
+- The listener serves TLS 1.3 only, using the aws-lc-rs provider. The ring
+  provider has no post-quantum groups, so it is not used here.
+- `require_pq_group` (default `true`) offers only `X25519MLKEM768`. A client
+  that cannot negotiate it is refused at the handshake. Set it to `false` to
+  prefer `X25519MLKEM768` while still accepting X25519 and the NIST curves.
+- Without a `tls` section the service keeps serving plain HTTP. The
+  non-loopback refusal is unchanged: `allow_remote` is still required.
+- `GET /v1/health` reports `"transport": "https-hybrid"` or `"http"`.
+
+Proxies work too, and are the simpler choice when a certificate is already
+managed upstream:
+
+- **Caddy 2.10 or later** (built with Go 1.24 or later) negotiates
+  `X25519MLKEM768` by default. Keep the service on loopback and reverse-proxy
+  to it.
+- **nginx built against OpenSSL 3.5 or later** can offer the hybrid group with
+  `ssl_ecdh_curve X25519MLKEM768:X25519;`. Keep the service on loopback behind
+  it.
+
+Whichever path you use, confirm the negotiated group from a client. For
+example, `openssl s_client -groups X25519MLKEM768 -connect host:port` (with
+OpenSSL 3.5 or later) should complete the handshake.
+
 ## Key management
 
 Generate the key once:
@@ -95,10 +133,13 @@ Operational rules:
 
 ## Roadmap
 
-1. **Hybrid KEM export** — seal a memory export with X25519 + ML-KEM-768 so it
-   can be moved to another machine without sharing the at-rest key.
-2. **Hybrid TLS** — optional `rustls` listener using `X25519MLKEM768` for
-   non-loopback deployments.
+1. **Hybrid KEM export** — built. `coffer-memory export-keygen`, `export`, and
+   `import` seal one agent's memories to a recipient public key with HPKE
+   (`MLKEM768-X25519`, draft-ietf-hpke-pq; AES-256-GCM). The construction
+   follows the draft; the KEM decapsulation, combiner, and key schedule match
+   the draft's published test vectors, but the implementation has not been
+   audited and it is not a substitute for an audited library.
+2. **Hybrid TLS** — built as an optional `[tls]` listener (see above).
 3. **Optional signatures** — ML-DSA (FIPS 204) over audit checkpoints if
    entries must be verifiable by a third party.
 4. **Key rotation** — re-encrypt with a new key while keeping old envelopes

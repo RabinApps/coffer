@@ -3,7 +3,7 @@ use super::crypto::Cipher;
 use super::guard;
 use anyhow::{bail, Context, Result};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
@@ -77,6 +77,24 @@ pub struct MemoryRecord {
     pub created_at: String,
     pub updated_at: String,
     pub expires_at: Option<String>,
+}
+
+/// One page of results from [`MemoryStore::search`].
+#[derive(Debug)]
+pub struct SearchPage {
+    pub records: Vec<MemoryRecord>,
+    /// Rows examined and skipped because they failed to decrypt or decode.
+    pub skipped: usize,
+    /// True when a text query reached `limits.scan_limit`; matches may be missing.
+    pub truncated: bool,
+}
+
+/// Every live memory for one agent, from [`MemoryStore::snapshot_agent`].
+#[derive(Debug)]
+pub struct AgentSnapshot {
+    pub records: Vec<MemoryRecord>,
+    /// Rows left out because they failed to decrypt or decode.
+    pub skipped: usize,
 }
 
 #[derive(Debug, Default)]
@@ -168,7 +186,9 @@ impl MemoryStore {
         })
     }
 
-    pub fn save(&self, agent: &str, input: &SaveInput) -> Result<MemoryRecord> {
+    /// Validate one input without touching the database. Returns the absolute
+    /// expiry for its TTL, if any.
+    fn check_input(&self, input: &SaveInput) -> Result<Option<String>> {
         validate_namespace(&input.namespace)?;
         guard::validate(
             &input.kind,
@@ -177,15 +197,21 @@ impl MemoryStore {
             &input.tags,
             self.inner.limits.max_value_bytes,
         )?;
+        expiry_for(input.ttl_seconds)
+    }
 
-        let now = now_string();
-        let expires_at = expiry_for(input.ttl_seconds)?;
+    /// Insert or update one memory inside an open transaction. The input must
+    /// already have passed [`MemoryStore::check_input`].
+    fn write_one(
+        &self,
+        tx: &Transaction<'_>,
+        agent: &str,
+        input: &SaveInput,
+        now: &str,
+        expires_at: Option<String>,
+    ) -> Result<MemoryRecord> {
         let plaintext = serde_json::to_string(&input.value).context("encode memory value")?;
         let tags = serde_json::to_string(&input.tags).context("encode tags")?;
-
-        let mut conn = self.inner.conn.lock().expect("memory database poisoned");
-        let tx = conn.transaction().context("begin memory transaction")?;
-        purge_expired(&tx, &now)?;
 
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -199,14 +225,14 @@ impl MemoryStore {
         let (id, created_at, existed) = match existing {
             Some((id, created_at)) => (id, created_at, true),
             None => {
-                let count = live_count(&tx, agent, &now)?;
+                let count = live_count(tx, agent, now)?;
                 if count >= self.inner.limits.max_memories_per_agent {
                     return Err(StoreError::QuotaExceeded {
                         limit: self.inner.limits.max_memories_per_agent,
                     }
                     .into());
                 }
-                (Uuid::new_v4().to_string(), now.clone(), false)
+                (Uuid::new_v4().to_string(), now.to_string(), false)
             }
         };
 
@@ -230,7 +256,7 @@ impl MemoryStore {
         if existed {
             tx.execute(
                 "UPDATE memories SET kind = ?2, value_enc = ?3, tags = ?4, updated_at = ?5, expires_at = ?6, schema_version = ?7 WHERE id = ?1",
-                params![id, input.kind, value_enc, tags, now, expires_at, SCHEMA_CURRENT],
+                params![id, input.kind, value_enc, tags, now, expires_at.clone(), SCHEMA_CURRENT],
             )
             .context("update memory")?;
         } else {
@@ -247,13 +273,12 @@ impl MemoryStore {
                     tags,
                     created_at,
                     now,
-                    expires_at,
+                    expires_at.clone(),
                     SCHEMA_CURRENT
                 ],
             )
             .context("insert memory")?;
         }
-        tx.commit().context("commit memory")?;
 
         Ok(MemoryRecord {
             id,
@@ -264,9 +289,93 @@ impl MemoryStore {
             value: input.value.clone(),
             tags: input.tags.clone(),
             created_at,
-            updated_at: now,
+            updated_at: now.to_string(),
             expires_at,
         })
+    }
+
+    /// Insert or update one memory (upsert keyed by namespace and key).
+    pub fn save(&self, agent: &str, input: &SaveInput) -> Result<MemoryRecord> {
+        let expires_at = self.check_input(input)?;
+        let now = now_string();
+
+        let mut conn = self.inner.conn.lock().expect("memory database poisoned");
+        let tx = conn.transaction().context("begin memory transaction")?;
+        purge_expired(&tx, &now)?;
+        let record = self.write_one(&tx, agent, input, &now, expires_at)?;
+        tx.commit().context("commit memory")?;
+        Ok(record)
+    }
+
+    /// Insert or update several memories in ONE transaction. Every input is
+    /// validated before anything is written. The batch commits only if every
+    /// row succeeds, so any failure (including the quota) leaves the database
+    /// exactly as it was. Later inputs see earlier ones in the same batch, so a
+    /// repeated key updates the row written earlier in the batch.
+    pub fn save_many(&self, agent: &str, inputs: &[SaveInput]) -> Result<Vec<MemoryRecord>> {
+        let mut expiries = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            expiries.push(self.check_input(input)?);
+        }
+        let now = now_string();
+
+        let mut conn = self.inner.conn.lock().expect("memory database poisoned");
+        let tx = conn.transaction().context("begin memory batch")?;
+        purge_expired(&tx, &now)?;
+        let mut saved = Vec::with_capacity(inputs.len());
+        for (input, expires_at) in inputs.iter().zip(expiries) {
+            saved.push(self.write_one(&tx, agent, input, &now, expires_at)?);
+        }
+        tx.commit().context("commit memory batch")?;
+        Ok(saved)
+    }
+
+    /// Read every live memory for `agent` in ONE read transaction, so the rows
+    /// form a consistent snapshot. Rows that cannot be decrypted or decoded are
+    /// left out and counted in `skipped`.
+    pub fn snapshot_agent(&self, agent: &str) -> Result<AgentSnapshot> {
+        let now = now_string();
+        let rows: Vec<RawRow> = {
+            let mut conn = self.inner.conn.lock().expect("memory database poisoned");
+            let tx = conn.transaction().context("begin memory snapshot")?;
+            let rows: Vec<RawRow> = {
+                let mut statement = tx
+                    .prepare(&format!(
+                        "SELECT {SELECT_COLUMNS} FROM memories WHERE agent_id = ?1 ORDER BY updated_at DESC, id ASC"
+                    ))
+                    .context("prepare memory snapshot")?;
+                let rows = statement
+                    .query_map(params![agent], raw_from_row)
+                    .context("query memory snapshot")?
+                    .collect::<rusqlite::Result<Vec<RawRow>>>()
+                    .context("read memory snapshot")?;
+                rows
+            };
+            tx.commit().context("end memory snapshot")?;
+            rows
+        };
+
+        // Decryption runs after the lock is released; the rows are already fixed.
+        let mut records = Vec::with_capacity(rows.len());
+        let mut skipped = 0usize;
+        for raw in rows {
+            if is_expired(&raw, &now) {
+                continue;
+            }
+            let id = raw.id.clone();
+            match self.decode(raw) {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    skipped += 1;
+                    tracing::warn!(
+                        memory_id = %id,
+                        error = %format!("{error:#}"),
+                        "skipping unreadable memory row"
+                    );
+                }
+            }
+        }
+        Ok(AgentSnapshot { records, skipped })
     }
 
     pub fn get(&self, agent: &str, id: &str) -> Result<Option<MemoryRecord>> {
@@ -295,12 +404,24 @@ impl MemoryStore {
 
     /// Return matching memories plus the number of rows skipped because they
     /// failed to decrypt or decode. Only rows examined before the page filled
-    /// are counted.
+    /// are counted. Use [`MemoryStore::search`] to learn whether a text query
+    /// was cut short by `limits.scan_limit`.
     pub fn list_with_skips(
         &self,
         agent: &str,
         filter: &ListFilter,
     ) -> Result<(Vec<MemoryRecord>, usize)> {
+        let page = self.search(agent, filter)?;
+        Ok((page.records, page.skipped))
+    }
+
+    /// Search one page of memories. A text query must decrypt each candidate
+    /// row, so it examines at most `limits.scan_limit` rows per call. The
+    /// `truncated` flag is set when that bound was reached; matches beyond it
+    /// may be missing. The flag can also be set when the candidates end exactly
+    /// at the bound. Namespace and kind filters run in SQL and do not count
+    /// against the bound.
+    pub fn search(&self, agent: &str, filter: &ListFilter) -> Result<SearchPage> {
         let limit = filter.limit.clamp(1, 500);
         let offset = filter.offset.min(100_000);
         let wanted = offset + limit;
@@ -315,15 +436,29 @@ impl MemoryStore {
             .as_ref()
             .map(|query| query.to_lowercase())
             .filter(|query| !query.is_empty());
+        let scan_budget = if needle.is_some() {
+            usize::try_from(self.inner.limits.scan_limit.max(1)).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
 
         let mut cursor: Option<(String, String)> = None;
         let mut matched = 0usize;
+        let mut examined = 0usize;
         let mut skipped = 0usize;
+        let mut truncated = false;
         let mut records = Vec::new();
 
         'scan: loop {
-            let batch = self.fetch_batch(agent, filter, &now, cursor.as_ref())?;
+            let remaining = scan_budget - examined;
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            let page_rows = remaining.min(SCAN_BATCH);
+            let batch = self.fetch_batch(agent, filter, &now, cursor.as_ref(), page_rows)?;
             let batch_len = batch.len();
+            examined += batch_len;
             if let Some(last) = batch.last() {
                 cursor = Some((last.updated_at.clone(), last.id.clone()));
             }
@@ -360,12 +495,22 @@ impl MemoryStore {
                 }
             }
 
-            if batch_len < SCAN_BATCH {
+            if batch_len < page_rows {
                 break;
             }
         }
 
-        Ok((records, skipped))
+        if truncated {
+            tracing::warn!(
+                scan_limit = scan_budget,
+                "memory search reached limits.scan_limit; results may be incomplete"
+            );
+        }
+        Ok(SearchPage {
+            records,
+            skipped,
+            truncated,
+        })
     }
 
     /// Fetch one keyset page ordered by (updated_at DESC, id ASC). Namespace,
@@ -376,6 +521,7 @@ impl MemoryStore {
         filter: &ListFilter,
         now: &str,
         cursor: Option<&(String, String)>,
+        page_rows: usize,
     ) -> Result<Vec<RawRow>> {
         let mut sql = format!("SELECT {SELECT_COLUMNS} FROM memories WHERE agent_id = ?1");
         let mut args: Vec<String> = vec![agent.to_string()];
@@ -402,7 +548,7 @@ impl MemoryStore {
             ));
         }
         sql.push_str(&format!(
-            " ORDER BY updated_at DESC, id ASC LIMIT {SCAN_BATCH}"
+            " ORDER BY updated_at DESC, id ASC LIMIT {page_rows}"
         ));
 
         let conn = self.inner.conn.lock().expect("memory database poisoned");
@@ -879,10 +1025,10 @@ mod tests {
     }
 
     #[test]
-    fn search_finds_match_beyond_old_scan_window() {
-        let (_dir, store) = store();
+    fn search_reports_truncation_beyond_default_scan_limit() {
+        let (_dir, store) = store_with_limits(Limits::default());
         // The target is the oldest row, so it sits past 5,000 newer rows in
-        // the updated_at DESC order.
+        // the updated_at DESC order and lies beyond the default scan_limit.
         let target = store
             .save("alex", &note("needle", "the buried reference"))
             .unwrap();
@@ -898,9 +1044,38 @@ mod tests {
             limit: 10,
             ..ListFilter::default()
         };
-        let found = store.list("alex", &filter).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, target.id);
+        let page = store.search("alex", &filter).unwrap();
+        // The match is not returned, but the caller is told results may be
+        // incomplete rather than being shown an empty, complete-looking page.
+        assert!(page.records.is_empty());
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn search_finds_match_beyond_default_scan_limit_when_configured() {
+        let (_dir, store) = store_with_limits(Limits {
+            scan_limit: 10_000,
+            ..Limits::default()
+        });
+        let target = store
+            .save("alex", &note("needle", "the buried reference"))
+            .unwrap();
+        execute(
+            &store,
+            "UPDATE memories SET updated_at = '2001-01-01T00:00:00Z' WHERE id = ?1",
+            &target.id,
+        );
+        insert_filler(&store, "alex", 5_100, "2024-06-01T00:00:00Z");
+
+        let filter = ListFilter {
+            query: Some("buried".to_string()),
+            limit: 10,
+            ..ListFilter::default()
+        };
+        let page = store.search("alex", &filter).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].id, target.id);
+        assert!(!page.truncated);
     }
 
     #[test]

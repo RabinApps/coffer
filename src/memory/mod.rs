@@ -9,10 +9,13 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod crypto;
+pub mod export;
 pub mod guard;
+pub mod hpke;
 pub mod mcp;
 pub mod server;
 pub mod store;
+pub mod tls;
 
 use anyhow::{Context, Result};
 use std::path::Path;

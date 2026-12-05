@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `limits.scan_limit` bounds how many rows a text search decrypts (default 5,000). A search that reaches it returns `truncated: true` over HTTP and MCP.
+- `coffer-memory export-keygen`, `export` and `import` move one agent's memories
+  to another machine. Exports are sealed with HPKE to a hybrid post-quantum
+  recipient key (X25519 + ML-KEM-768, AES-256-GCM), so the at-rest key never
+  leaves the source. The construction follows draft-ietf-hpke-pq and matches
+  its published test vectors for decapsulation, the key schedule and the AEAD.
+  It has not been independently audited. Import is all-or-nothing: a failed
+  record rolls back the whole import.
+- Optional HTTPS listener for `coffer-memory`, enabled with a `tls` section
+  (`cert_file`, `key_file`, `require_pq_group`). It negotiates X25519MLKEM768
+  and serves TLS 1.3 only. With `require_pq_group` (the default) a client that
+  cannot offer the hybrid group is refused. Handshakes time out after 10
+  seconds, idle connections after 30 seconds, and shutdown drains for at most
+  30 seconds.
+- `/v1/health` reports the real crypto posture: `at_rest_security_bits_pq`,
+  `transport` and `export_kem`.
+
 - `coffer update check` reports the installed and latest releases. It makes no
   changes.
 - `coffer update install [--version X.Y.Z] [--allow-downgrade]` downloads the
@@ -28,6 +45,14 @@ All notable changes to this project are documented here. The format follows
 - `coffer update install` refuses to run when the binary is managed by
   Homebrew (under a `Cellar` or the Homebrew prefix) and says to use
   `brew upgrade coffer`. `coffer update check` gives the matching hint.
+
+### Changed
+
+- The minimum supported Rust version is 1.89. `uuid` 1.29 and `icu` 2.4 in the
+  lockfile already require it.
+- `/v1/health` no longer reports `"post_quantum": true`, which overstated the
+  transport. Clients that read that field must read `at_rest_security_bits_pq`
+  and `transport` instead.
 
 ## [0.2.0] - 2026-12-05
 

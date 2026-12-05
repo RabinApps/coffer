@@ -10,6 +10,8 @@ pub const SUPPORTED_SUITE: &str = "aes-256-gcm";
 pub const MAX_VALUE_BYTES_CAP: usize = 1_048_576;
 /// Largest allowed `limits.max_memories_per_agent`.
 pub const MAX_MEMORIES_PER_AGENT_CAP: i64 = 100_000;
+/// Largest allowed `limits.scan_limit`.
+pub const MAX_SCAN_LIMIT: i64 = 100_000;
 
 fn default_listen() -> String {
     "127.0.0.1".to_string()
@@ -25,6 +27,10 @@ fn default_suite() -> String {
 
 fn default_max_value_bytes() -> usize {
     64 * 1024
+}
+
+fn default_require_pq_group() -> bool {
+    true
 }
 
 fn default_max_memories() -> i64 {
@@ -78,6 +84,22 @@ impl Default for Limits {
     }
 }
 
+/// Optional HTTPS listener. When present, the service serves TLS 1.3 only with
+/// the aws-lc-rs provider. Without it the service speaks plain HTTP.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM certificate chain.
+    pub cert_file: PathBuf,
+    /// PEM private key. On unix it must not be readable by group or others.
+    pub key_file: PathBuf,
+    /// When true, the only key-exchange group offered is X25519MLKEM768 (RFC
+    /// 10024 hybrid), so a client without it cannot connect. When false, the
+    /// hybrid group is preferred and X25519 and the NIST curves remain allowed.
+    #[serde(default = "default_require_pq_group")]
+    pub require_pq_group: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAgent {
@@ -111,6 +133,9 @@ pub struct MemoryConfig {
     /// Refuse to bind a non-loopback address unless this is explicitly set.
     #[serde(default)]
     pub allow_remote: bool,
+    /// Serve HTTPS with a hybrid post-quantum key exchange instead of plain HTTP.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 impl MemoryConfig {
@@ -146,11 +171,31 @@ impl MemoryConfig {
         if self.limits.scan_limit <= 0 {
             bail!("limits.scan_limit must be positive");
         }
+        if self.limits.scan_limit > MAX_SCAN_LIMIT {
+            bail!(
+                "limits.scan_limit is {} but may be at most {MAX_SCAN_LIMIT}",
+                self.limits.scan_limit
+            );
+        }
         if !self.allow_remote && !is_loopback(&self.listen) {
             bail!(
                 "listen is {:?} but allow_remote is false; bind 127.0.0.1 or set allow_remote",
                 self.listen
             );
+        }
+        // `serve` binds `listen:port` from the config with the same parse, so
+        // refuse here whatever it would refuse to bind.
+        let bind = format!("{}:{}", self.listen, self.port);
+        if bind.parse::<std::net::SocketAddr>().is_err() {
+            bail!(
+                "listen {:?} with port {} is not a bare IP address; serve cannot bind {bind:?}. \
+                 Put only the address in listen, for example 0.0.0.0, and the port in port",
+                self.listen,
+                self.port
+            );
+        }
+        if let Some(tls) = &self.tls {
+            validate_tls(tls)?;
         }
         for (name, agent) in &self.agents {
             if name.is_empty() {
@@ -167,6 +212,35 @@ impl MemoryConfig {
         }
         Ok(())
     }
+}
+
+/// Checks that the TLS files exist, are readable, and that the key is private.
+/// PEM parsing happens when the listener is built, before it binds.
+pub fn validate_tls(tls: &TlsConfig) -> Result<()> {
+    std::fs::File::open(&tls.cert_file)
+        .with_context(|| format!("tls.cert_file {} is not readable", tls.cert_file.display()))?;
+    let key = std::fs::File::open(&tls.key_file)
+        .with_context(|| format!("tls.key_file {} is not readable", tls.key_file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = key
+            .metadata()
+            .with_context(|| format!("stat tls.key_file {}", tls.key_file.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "tls.key_file {} has mode {mode:o} and is accessible to other users; run: chmod 600 {}",
+                tls.key_file.display(),
+                tls.key_file.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = key;
+    Ok(())
 }
 
 pub fn is_loopback(host: &str) -> bool {
@@ -249,6 +323,7 @@ mod tests {
                 },
             )]),
             allow_remote: false,
+            tls: None,
         }
     }
 
@@ -291,6 +366,106 @@ mod tests {
         assert!(error.contains("max_memories_per_agent"), "{error}");
         config.limits.max_memories_per_agent = MAX_MEMORIES_PER_AGENT_CAP;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_scan_limit_above_cap() {
+        let mut config = config();
+        config.limits.scan_limit = MAX_SCAN_LIMIT + 1;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("scan_limit"), "{error}");
+        config.limits.scan_limit = i64::MAX;
+        assert!(config.validate().is_err());
+        config.limits.scan_limit = MAX_SCAN_LIMIT;
+        config.validate().unwrap();
+        // The default and the shipped example value stay valid.
+        config.limits = Limits::default();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn listen_must_be_a_bare_address_that_serve_can_bind() {
+        let mut config = config();
+        config.allow_remote = true;
+        config.listen = "0.0.0.0:80".to_string();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("not a bare IP address"), "{error}");
+        config.listen = "0.0.0.0".to_string();
+        config.validate().unwrap();
+    }
+
+    fn tls_fixture(mode: u32) -> (tempfile::TempDir, TlsConfig) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, "not parsed here").unwrap();
+        std::fs::write(&key, "not parsed here").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let tls = TlsConfig {
+            cert_file: cert,
+            key_file: key,
+            require_pq_group: true,
+        };
+        (dir, tls)
+    }
+
+    #[test]
+    fn accepts_tls_with_private_key() {
+        let (_dir, tls) = tls_fixture(0o600);
+        let mut config = config();
+        config.tls = Some(tls);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_tls_cert() {
+        let (_dir, mut tls) = tls_fixture(0o600);
+        tls.cert_file = tls.key_file.with_file_name("missing-cert.pem");
+        let mut config = config();
+        config.tls = Some(tls);
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("tls.cert_file"), "{error}");
+    }
+
+    #[test]
+    fn rejects_missing_tls_key() {
+        let (_dir, mut tls) = tls_fixture(0o600);
+        tls.key_file = tls.cert_file.with_file_name("missing-key.pem");
+        let mut config = config();
+        config.tls = Some(tls);
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("tls.key_file"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_group_or_world_readable_tls_key() {
+        for mode in [0o644, 0o640, 0o604] {
+            let (_dir, tls) = tls_fixture(mode);
+            let mut config = config();
+            config.tls = Some(tls);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("chmod 600"), "mode {mode:o}: {error}");
+        }
+    }
+
+    #[test]
+    fn tls_section_rejects_unknown_fields() {
+        let raw = r#"{"cert_file":"c.pem","key_file":"k.pem","bogus":true}"#;
+        assert!(serde_json::from_str::<TlsConfig>(raw).is_err());
+    }
+
+    #[test]
+    fn tls_require_pq_group_defaults_to_true() {
+        let raw = r#"{"cert_file":"c.pem","key_file":"k.pem"}"#;
+        let tls: TlsConfig = serde_json::from_str(raw).unwrap();
+        assert!(tls.require_pq_group);
     }
 
     #[test]
