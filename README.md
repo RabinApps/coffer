@@ -92,6 +92,23 @@ Each command depends on the one before it, so a failed download or checksum stop
 the sequence before anything is extracted or run. `sha256sum` is used on Linux
 and `shasum` on macOS.
 
+### Checking for and installing updates
+
+Coffer never updates itself in the background. You run these commands yourself:
+
+```bash
+coffer update check      # report the installed and latest versions; changes nothing
+coffer update install    # download, verify, and install the latest release
+```
+
+`install` refuses to proceed unless three things pass: the archive matches the
+published SHA-256, its build provenance is verified with `gh attestation verify`
+(so the `gh` CLI must be installed), and the archive contains both binaries.
+Only then does it replace `coffer` and `coffer-memory` in the directory that
+holds the running binary, keeping the previous binaries as `*.previous`. It does
+not restart services; restart `coffer` and `coffer-memory` afterwards. To
+install an older version, pass `--version X.Y.Z --allow-downgrade`.
+
 To build from source instead, see [Quick start](#quick-start) below. Release
 history is in the [changelog](https://github.com/RabinApps/coffer/blob/main/CHANGELOG.md).
 

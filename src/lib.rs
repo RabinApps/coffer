@@ -18,3 +18,4 @@ pub mod openbao;
 pub mod redact;
 pub mod render;
 pub mod server;
+pub mod update;
