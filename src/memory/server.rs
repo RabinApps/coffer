@@ -1,6 +1,6 @@
 use super::auth::{allows_namespace, authenticate};
 use super::config::{validate_namespace, MemoryConfig, MemoryConfigStore};
-use super::store::{ListFilter, MemoryStore, SaveInput};
+use super::store::{ListFilter, MemoryStore, SaveInput, StoreError};
 use crate::error::ApiError;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
@@ -52,11 +52,49 @@ pub async fn health(State(state): State<MemoryState>) -> Json<Value> {
     }))
 }
 
+/// Logs a failure with its full cause chain and returns a generic 500. The
+/// error text can name paths or SQL details, so it never reaches the client.
+fn internal(context: &'static str, error: &anyhow::Error) -> ApiError {
+    tracing::error!(error = %format!("{error:#}"), "{context}");
+    ApiError::internal()
+}
+
+/// Maps a store failure to a client-safe response. Typed refusals become
+/// 409 (quota) or 400 (invalid); anything else is logged and returned as 500.
+pub fn status_for_store_error(error: &anyhow::Error) -> ApiError {
+    match error.downcast_ref::<StoreError>() {
+        Some(StoreError::QuotaExceeded { .. }) => ApiError::conflict(error_message(error)),
+        Some(StoreError::Invalid(message)) => ApiError::bad_request(message.clone()),
+        None => internal("memory store operation failed", error),
+    }
+}
+
+fn error_message(error: &anyhow::Error) -> String {
+    error
+        .downcast_ref::<StoreError>()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// Rejects a value whose serialized JSON exceeds `max_bytes` with 413.
+pub fn check_value_size(value: &Value, max_bytes: usize) -> Result<(), ApiError> {
+    let size = serde_json::to_vec(value)
+        .map_err(|error| internal("serialize memory value", &error.into()))?
+        .len();
+    if size > max_bytes {
+        return Err(ApiError::payload_too_large());
+    }
+    Ok(())
+}
+
 fn require_agent(
     state: &MemoryState,
     headers: &HeaderMap,
 ) -> Result<(Arc<MemoryConfig>, String, super::config::MemoryAgent), ApiError> {
-    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let config = state
+        .config
+        .get()
+        .map_err(|error| internal("load memory config", &error))?;
     let (name, agent) = authenticate(&config, headers).ok_or_else(ApiError::unauthorized)?;
     let agent = agent.clone();
     Ok((config, name, agent))
@@ -108,7 +146,7 @@ pub async fn list(
     let memories = state
         .store
         .list(&agent_name, &filter)
-        .map_err(|_| ApiError::internal())?;
+        .map_err(|error| internal("memory list failed", &error))?;
 
     state
         .audit
@@ -140,6 +178,8 @@ pub async fn save(
     let (config, agent_name, agent) = require_agent(&state, &headers)?;
     ensure_namespace(&agent, &input.namespace)?;
 
+    check_value_size(&input.value, config.limits.max_value_bytes)?;
+
     super::guard::validate(
         &input.kind,
         &input.key,
@@ -165,7 +205,7 @@ pub async fn save(
     let record = state
         .store
         .save(&agent_name, &input)
-        .map_err(|_| ApiError::internal())?;
+        .map_err(|error| status_for_store_error(&error))?;
 
     state
         .audit
@@ -198,7 +238,7 @@ pub async fn get_one(
     let record = state
         .store
         .get(&agent_name, &id)
-        .map_err(|_| ApiError::internal())?
+        .map_err(|error| internal("memory get failed", &error))?
         .filter(|record| allows_namespace(&agent, &record.namespace))
         .ok_or_else(ApiError::not_found)?;
 
@@ -232,7 +272,7 @@ pub async fn forget(
     let record = state
         .store
         .get(&agent_name, &id)
-        .map_err(|_| ApiError::internal())?;
+        .map_err(|error| internal("memory lookup for forget failed", &error))?;
     if let Some(record) = &record {
         if !allows_namespace(&agent, &record.namespace) {
             return Err(ApiError::not_found());
@@ -252,7 +292,7 @@ pub async fn forget(
     let forgotten = state
         .store
         .forget(&agent_name, &id)
-        .map_err(|_| ApiError::internal())?;
+        .map_err(|error| internal("memory forget failed", &error))?;
     if !forgotten {
         return Err(ApiError::not_found());
     }
@@ -322,5 +362,67 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    #[test]
+    fn quota_refusal_maps_to_409_with_message() {
+        let error = anyhow::Error::from(StoreError::QuotaExceeded { limit: 3 });
+        let mapped = status_for_store_error(&error);
+        assert_eq!(mapped.status, StatusCode::CONFLICT);
+        assert_eq!(mapped.code, "memory_limit_reached");
+        assert_eq!(
+            mapped.detail.as_deref(),
+            Some("memory limit reached (3 per agent)")
+        );
+    }
+
+    #[test]
+    fn quota_refusal_survives_added_context() {
+        let error = anyhow::Error::from(StoreError::QuotaExceeded { limit: 7 }).context("save");
+        let mapped = status_for_store_error(&error);
+        assert_eq!(mapped.status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn invalid_maps_to_400_with_message() {
+        let error = anyhow::Error::from(StoreError::Invalid("ttl_seconds must be positive".into()));
+        let mapped = status_for_store_error(&error);
+        assert_eq!(mapped.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            mapped.detail.as_deref(),
+            Some("ttl_seconds must be positive")
+        );
+    }
+
+    #[test]
+    fn other_errors_map_to_500_without_detail() {
+        let error = anyhow::anyhow!("sqlite failed at /var/lib/coffer/secret.db");
+        let mapped = status_for_store_error(&error);
+        assert_eq!(mapped.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(mapped.code, "internal_error");
+        assert!(mapped.detail.is_none());
+    }
+
+    #[test]
+    fn oversized_value_maps_to_413() {
+        let value = json!({ "text": "x".repeat(200) });
+        let error = check_value_size(&value, 64).unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code, "payload_too_large");
+    }
+
+    #[test]
+    fn value_at_limit_is_accepted() {
+        let value = json!("abc");
+        let size = serde_json::to_vec(&value).unwrap().len();
+        assert!(check_value_size(&value, size).is_ok());
+        assert!(check_value_size(&value, size - 1).is_err());
     }
 }
