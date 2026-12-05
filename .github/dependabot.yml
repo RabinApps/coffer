@@ -7,6 +7,22 @@ updates:
     groups:
       rust-dependencies:
         patterns: ["*"]
+    # Major version bumps are reviewed and migrated by hand. The crypto crates
+    # below also skip minor bumps, because 0.x minors are breaking; they still
+    # receive patch updates. Revisit each one deliberately.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "rand"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "aes-gcm"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "base64"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "rusqlite"
+        update-types: ["version-update:semver-minor"]
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
