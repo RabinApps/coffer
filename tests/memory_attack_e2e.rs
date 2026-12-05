@@ -30,7 +30,6 @@ const SECRET_TEXT: &str = "attack-plaintext-marker";
 
 struct Env {
     dir: TempDir,
-    port: u16,
     config: PathBuf,
     db: PathBuf,
     audit: PathBuf,
@@ -66,7 +65,6 @@ fn setup() -> Env {
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     Env {
         dir,
-        port,
         config: config_path,
         db,
         audit,
@@ -97,32 +95,48 @@ impl Server {
     }
 }
 
+/// Writes the port the child will bind into the config file it reads.
+fn set_port(config: &Path, port: u16) {
+    let mut value: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    value["port"] = json!(port);
+    std::fs::write(config, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+/// Starts a child on a port from `free_port`. The port is free only until the
+/// child binds it, so another process may take it first. Then the child exits
+/// and the start is retried on a new port. A foreign server that answers
+/// `/v1/health` before the child exits is not caught here; the child's exit
+/// then shows up as a crash in `Server::alive`.
 #[allow(clippy::zombie_processes)]
 async fn start(env: &Env) -> Server {
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
-        .arg("--config")
-        .arg(&env.config)
-        .env("RUST_LOG", "error")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn coffer-memory");
-    let server = Server {
-        child,
-        port: env.port,
-    };
     let client = reqwest::Client::new();
-    for _ in 0..200 {
-        let healthy = client
-            .get(format!("{}/v1/health", server.base()))
-            .send()
-            .await
-            .map(|response| response.status().is_success())
-            .unwrap_or(false);
-        if healthy {
-            return server;
+    for _ in 0..5 {
+        let port = free_port();
+        set_port(&env.config, port);
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+            .arg("--config")
+            .arg(&env.config)
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coffer-memory");
+        let mut server = Server { child, port };
+        for _ in 0..200 {
+            if !server.alive() {
+                break;
+            }
+            let healthy = client
+                .get(format!("{}/v1/health", server.base()))
+                .send()
+                .await
+                .map(|response| response.status().is_success())
+                .unwrap_or(false);
+            if healthy && server.alive() {
+                return server;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("coffer-memory did not become healthy");
 }
@@ -744,7 +758,12 @@ async fn sqli_in_query_and_paging_params_is_matched_as_text() {
     for &payload in SQLI {
         let (status, text) =
             list(&c, &base, ALEX, &[("q", payload), ("namespace", "default")]).await;
-        if status != StatusCode::OK || text.to_lowercase().contains("sql") {
+        // The search is literal, so a payload matches nothing. A server that
+        // ignores `q` would return the seeded note here.
+        let matched = json_of(&text)["memories"]
+            .as_array()
+            .is_none_or(|memories| !memories.is_empty());
+        if status != StatusCode::OK || matched || text.to_lowercase().contains("sql") {
             failures.push(format!("q {payload:?}: {status} {text}"));
         }
     }
@@ -1094,14 +1113,14 @@ async fn finding_guard_bypass_homoglyph_secret_field_name_is_stored() {
 // 6. Oversized and malformed bodies
 // ---------------------------------------------------------------------------
 
-/// Sends a body and returns the status and text, or `None` if the server
-/// closed the connection before answering (a refusal with no content).
+/// Sends a body and returns the status and text. Transport and body-read
+/// errors are returned to the caller, never turned into a pass.
 async fn post_raw(
     c: &reqwest::Client,
     base: &str,
     content_type: Option<&str>,
     body: String,
-) -> Option<(StatusCode, String)> {
+) -> Result<(StatusCode, String), reqwest::Error> {
     let mut request = c
         .post(format!("{base}/v1/memories"))
         .bearer_auth(ALEX)
@@ -1109,9 +1128,22 @@ async fn post_raw(
     if let Some(content_type) = content_type {
         request = request.header("content-type", content_type);
     }
-    let response = request.send().await.ok()?;
+    let response = request.send().await?;
     let status = response.status();
-    Some((status, response.text().await.unwrap_or_default()))
+    Ok((status, response.text().await?))
+}
+
+/// For cases where the server may close the connection before answering (a
+/// refusal with no content). A closed or reset connection gives `None`. A
+/// timeout is never accepted, because it means the endpoint stopped answering.
+fn early_close(
+    result: Result<(StatusCode, String), reqwest::Error>,
+) -> Option<(StatusCode, String)> {
+    match result {
+        Ok(response) => Some(response),
+        Err(error) if error.is_timeout() => panic!("endpoint did not answer: {error}"),
+        Err(_) => None,
+    }
 }
 
 fn assert_client_error(label: &str, result: &Option<(StatusCode, String)>, tmp: &str) {
@@ -1132,7 +1164,7 @@ async fn oversized_bodies_are_refused_with_413() {
     // Above the 256 KiB transport limit.
     let huge = json!({"kind": "note", "key": "huge", "value": {"text": "a".repeat(300 * 1024)}})
         .to_string();
-    let result = post_raw(&c, &base, Some("application/json"), huge).await;
+    let result = early_close(post_raw(&c, &base, Some("application/json"), huge).await);
     if let Some((status, _)) = &result {
         assert_eq!(*status, StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -1176,7 +1208,7 @@ async fn malformed_json_and_deep_nesting_are_rejected() {
         ),
     ];
     for (label, body) in cases {
-        let result = post_raw(&c, &base, Some("application/json"), body).await;
+        let result = early_close(post_raw(&c, &base, Some("application/json"), body).await);
         assert_client_error(label, &result, &tmp);
         if let Some((status, _)) = &result {
             assert!(!status.is_success(), "{label}: {status}");
@@ -1205,7 +1237,8 @@ async fn duplicate_keys_are_refused_or_resolved_before_the_guard() {
     // Duplicate keys inside value: the last one wins for both guard and store,
     // so a secret in the winning field must still be refused.
     let nested = r#"{"kind":"note","key":"dup-nested","value":{"note":"ok","password":"","password":"hunter2-real"}}"#;
-    let result = post_raw(&c, &base, Some("application/json"), nested.to_string()).await;
+    let result =
+        early_close(post_raw(&c, &base, Some("application/json"), nested.to_string()).await);
     if let Some((status, text)) = result {
         assert_eq!(
             status,
@@ -1249,7 +1282,16 @@ async fn ttl_edge_values_are_refused_without_panic() {
         let body = format!(
             r#"{{"kind":"note","key":"ttl-probe","value":{{"text":"x"}},"ttl_seconds":{ttl}}}"#
         );
-        let result = post_raw(&c, &base, Some("application/json"), body).await;
+        // A case with an expected status must get a response. Only the other
+        // cases may see the connection close without an answer.
+        let result = match expected {
+            Some(_) => Some(
+                post_raw(&c, &base, Some("application/json"), body)
+                    .await
+                    .expect(label),
+            ),
+            None => early_close(post_raw(&c, &base, Some("application/json"), body).await),
+        };
         assert_client_error(label, &result, &tmp);
         if let (Some(expected), Some((status, text))) = (expected, &result) {
             assert_eq!(*status, expected, "{label}: {text}");
@@ -1271,14 +1313,14 @@ async fn wrong_or_missing_content_type_is_415() {
         Some("application/x-www-form-urlencoded"),
         None,
     ] {
-        let result = post_raw(&c, &base, content_type, body.clone()).await;
-        if let Some((status, text)) = result {
-            assert_eq!(
-                status,
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "{content_type:?}: {text}"
-            );
-        }
+        let (status, text) = post_raw(&c, &base, content_type, body.clone())
+            .await
+            .expect("415 refusal returns a response");
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type:?}: {text}"
+        );
     }
     assert_alive_and_healthy(&mut server).await;
 }
@@ -1322,20 +1364,34 @@ async fn unexpected_methods_expose_no_data() {
     }
     assert_no_failures("method confusion", &failures);
 
-    // HEAD is served for GET routes. It must carry no body.
-    let (status, text) = send(
-        c.head(format!("{base}/v1/memories?namespace=default"))
-            .bearer_auth(ALEX),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(text.is_empty(), "HEAD returned a body");
-    let (status, text) = send(c.head(format!("{base}/v1/memories/{id}")).bearer_auth(ALEX)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(text.is_empty(), "HEAD returned a body");
-    let (status, text) = send(c.head(format!("{base}/v1/memories/{id}"))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(text.is_empty());
+    // HEAD is served for GET routes. It must carry no body. The decoded client
+    // cannot show bytes after the headers, so read the raw response instead.
+    let heads = [
+        (
+            "/v1/memories?namespace=default".to_string(),
+            vec![bearer(ALEX)],
+            StatusCode::OK,
+        ),
+        (
+            format!("/v1/memories/{id}"),
+            vec![bearer(ALEX)],
+            StatusCode::OK,
+        ),
+        (
+            format!("/v1/memories/{id}"),
+            vec![],
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (target, headers, expected) in heads {
+        let raw = raw_exchange(server.port, &http("HEAD", &target, headers, b""));
+        assert_eq!(raw.status(), Some(expected.as_u16()), "HEAD {target}");
+        assert!(
+            raw.body().is_empty(),
+            "HEAD {target} sent bytes after the headers: {:?}",
+            raw.body()
+        );
+    }
     assert_alive_and_healthy(&mut server).await;
 }
 

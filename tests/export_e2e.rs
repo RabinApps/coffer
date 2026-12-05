@@ -187,10 +187,20 @@ fn key_files(dir: &Path, name: &str, config: &Path) -> KeyFiles {
             keys.sign_public.to_str().unwrap(),
         ],
     );
+    // export-keygen must create the secret files private. Check that; do not
+    // correct it here.
     #[cfg(unix)]
     {
-        set_mode(&keys.secret, 0o600);
-        set_mode(&keys.sign_secret, 0o600);
+        use std::os::unix::fs::PermissionsExt;
+        for secret in [&keys.secret, &keys.sign_secret] {
+            let mode = std::fs::metadata(secret).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "{} must be created mode 0600",
+                secret.display()
+            );
+        }
     }
     keys
 }

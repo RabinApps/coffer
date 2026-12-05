@@ -6,7 +6,7 @@ use coffer::memory::{
 use serde_json::json;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 /// Coffer Memory stores non-secret references and context for AI agents.
@@ -108,6 +108,9 @@ enum Command {
         sign_key: PathBuf,
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
+        /// Replace an existing file at --out. Refused by default.
+        #[arg(long)]
+        force: bool,
     },
     /// Import a sealed export into one agent's scope. Refused unless the
     /// signature verifies under --sender; nothing is written before that.
@@ -244,12 +247,21 @@ async fn main() -> Result<()> {
             recipient,
             sign_key,
             out,
+            force,
         } => {
             let build = memory::build(&config_path)?;
             let envelope =
                 memory::export::export_agent(&build.store, &agent, &recipient, &sign_key)?;
-            std::fs::write(&out, envelope)
-                .with_context(|| format!("write export: {}", out.display()))?;
+            // The export must never replace an input it depends on.
+            let protected: [&Path; 6] = [
+                recipient.as_path(),
+                sign_key.as_path(),
+                config_path.as_path(),
+                build.config.db_path.as_path(),
+                build.config.key_file.as_path(),
+                build.config.audit_log.as_path(),
+            ];
+            memory::export::write_export(&out, &envelope, force, &protected)?;
             build
                 .audit
                 .append(json!({
@@ -271,7 +283,32 @@ async fn main() -> Result<()> {
             from,
         } => {
             let build = memory::build(&config_path)?;
-            let written = memory::export::import_agent(&build.store, &agent, &key, &from, &sender)?;
+            // The attempt is recorded durably before any row is committed. If
+            // that record cannot be written, nothing is imported.
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_import",
+                    "agent": agent,
+                    "status": "started",
+                }))
+                .await?;
+            let written =
+                match memory::export::import_agent(&build.store, &agent, &key, &from, &sender) {
+                    Ok(written) => written,
+                    Err(error) => {
+                        // The started entry stands alone; no success is recorded.
+                        let _ = build
+                            .audit
+                            .append(json!({
+                                "event": "memory_import",
+                                "agent": agent,
+                                "status": "failed",
+                            }))
+                            .await;
+                        return Err(error);
+                    }
+                };
             build
                 .audit
                 .append(json!({

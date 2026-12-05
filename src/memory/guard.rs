@@ -41,6 +41,20 @@ static SECRET_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Credential shapes checked on the joined strings. Unlike `SECRET_PREFIX`, each
+/// alternative needs the body length of its format, so a bare prefix that forms
+/// by accident at a field boundary (`staging` + `hp_migration`) is not refused.
+/// A full-length token split across fields is still refused.
+static JOINED_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(ghp_|gho_|ghu_|ghs_|ghr_)[a-z0-9]{36}|github_pat_[a-z0-9_]{22,}|(sk_live_|rk_live_)[a-z0-9]{24,}|xox[abprs]-[a-z0-9-]{10,}|(^|[^a-z0-9])sk-[a-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    )
+    .unwrap()
+});
+
+/// Start of a JWT-shaped run. The run is every token character after `eyJ`.
+static JWT_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"eyJ[A-Za-z0-9_.\-]*").unwrap());
+
 /// Checks a memory before it is stored.
 ///
 /// `key` and `tags` are scanned like `value`. The key ends up in plaintext
@@ -90,9 +104,9 @@ pub fn validate(
     scan(kind, value, "$")?;
 
     // A secret split across the key, the tags and the values ("gh", "p_...")
-    // is only visible once the pieces are joined. Only the fixed prefixes and
-    // PEM headers are checked on the join: joining unrelated fields makes the
-    // generic entropy check unreliable.
+    // is only visible once the pieces are joined. Only full credential shapes,
+    // PEM headers and JWTs are checked on the join: joining unrelated fields
+    // makes the generic entropy check unreliable.
     let mut joined = String::from(key);
     for tag in tags {
         joined.push_str(tag);
@@ -391,19 +405,30 @@ fn is_wrapping(c: char) -> bool {
     )
 }
 
-/// Scans the joined strings of a memory. Only the fixed prefixes and PEM
-/// headers are checked, because the joined text mixes unrelated fields.
+/// Scans the joined strings of a memory. Only full credential shapes, PEM
+/// headers and JWTs are checked, because the joined text mixes unrelated fields.
 fn scan_joined(path: &str, joined: &str) -> Result<()> {
     let normalised = normalise(joined);
     for candidate in [joined, normalised.as_str()] {
-        if SECRET_PREFIX.is_match(candidate) {
+        if JOINED_CREDENTIAL.is_match(candidate) {
             bail!("refusing to store a value that looks like a credential at {path}");
         }
         if looks_like_pem(candidate) {
             bail!("refusing to store a private key at {path}");
         }
+        if contains_jwt(candidate) {
+            bail!("refusing to store a JWT at {path}");
+        }
     }
     Ok(())
+}
+
+/// True when a JWT-shaped run appears anywhere in the text. `looks_like_jwt`
+/// needs the whole text to be the token, which a joined string never is.
+fn contains_jwt(text: &str) -> bool {
+    JWT_RUN
+        .find_iter(text)
+        .any(|run| looks_like_jwt(run.as_str()))
 }
 
 fn looks_like_pem(text: &str) -> bool {
@@ -632,6 +657,33 @@ mod tests {
             "f",
             &json!({"text": "note"}),
             &["gh".to_string(), format!("p_{rest}")],
+            1024
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn accepts_bare_prefix_formed_across_field_boundaries() {
+        // Joins to "staginghp_migrationscheduled": "ghp_" with no token body.
+        assert!(validate(
+            "note",
+            "staging",
+            &json!("scheduled"),
+            &["hp_migration".to_string()],
+            1024
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn scans_a_jwt_split_across_items() {
+        // Each item is under 32 characters and has one dot, so neither item is
+        // a JWT or a high-entropy token on its own.
+        assert!(validate(
+            "note",
+            "key",
+            &json!({"parts": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOi", "IxIn0.signature"]}),
+            &[],
             1024
         )
         .is_err());

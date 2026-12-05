@@ -339,8 +339,13 @@ fn check_extras(label: &str, extras: &[Value], want: Want) {
 impl Session {
     async fn send_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("stdin already closed");
-        stdin.write_all(bytes).await.expect("write to mcp stdin");
-        stdin.flush().await.expect("flush mcp stdin");
+        // Bounded so a child that stops reading fails the test instead of hanging it.
+        tokio::time::timeout(TIMEOUT, async {
+            stdin.write_all(bytes).await.expect("write to mcp stdin");
+            stdin.flush().await.expect("flush mcp stdin");
+        })
+        .await
+        .expect("mcp stopped reading stdin");
     }
 
     async fn send(&mut self, message: &Value) {
@@ -619,8 +624,13 @@ async fn mcp_malformed_jsonrpc_never_kills_the_session() {
     let listed = s
         .call(61, "memory_list", json!({ "namespace": "default" }))
         .await;
+    assert!(!is_error(&listed), "memory_list failed: {listed}");
+    let memories = payload_of(&listed)["memories"]
+        .as_array()
+        .cloned()
+        .expect("memory_list returns a memories array");
     assert!(
-        !text_of(&listed).contains("notification-write"),
+        memories.iter().all(|m| m["key"] != "notification-write"),
         "tools/call without id was executed: {listed}"
     );
 
@@ -1568,15 +1578,25 @@ async fn hot_reload_never_accepts_a_revoked_token() {
             matches!(session.try_call(2).await, Reply::Accepted),
             "round {round}: valid token refused before revocation"
         );
+        // Wait past mtime granularity so the revoked write is seen by the live
+        // session's config cache, as the other revocation tests do.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         fx.write_config_atomic(&revoked);
         let written = Instant::now();
-        let reply = session.try_call(3).await;
+        let reply = session
+            .call(3, "memory_list", json!({ "namespace": "default" }))
+            .await;
         timings_us.push(written.elapsed().as_micros());
-        assert!(
-            !matches!(reply, Reply::Accepted),
-            "round {round}: revoked token accepted in the live session"
+        // Revocation is a -32001 answer. A child that crashed would not give it.
+        assert_eq!(
+            reply["error"]["code"], -32001,
+            "round {round}: revoked token not refused with -32001: {reply}"
         );
-        let (_, stderr) = session.finish().await;
+        let (exited_cleanly, stderr) = session.finish().await;
+        assert!(
+            exited_cleanly,
+            "round {round}: session did not exit cleanly: {stderr}"
+        );
         assert!(!stderr.contains("panicked"), "round {round}: {stderr}");
     }
     eprintln!("same-session revoke to refusal, microseconds per round: {timings_us:?}");

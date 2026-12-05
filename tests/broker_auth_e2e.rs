@@ -147,6 +147,8 @@ enum Credential {
     Wrong,
     /// A valid token that belongs to a different agent.
     OtherAgent,
+    /// The owning agent's valid token.
+    Owner,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +170,7 @@ fn with_credential(request: RequestBuilder, credential: Credential) -> RequestBu
         Credential::EmptyBearer => request.header("authorization", "Bearer "),
         Credential::Wrong => request.bearer_auth(WRONG_TOKEN),
         Credential::OtherAgent => request.bearer_auth(OTHER_TOKEN),
+        Credential::Owner => request.bearer_auth(AGENT_TOKEN),
     }
 }
 
@@ -255,6 +258,16 @@ async fn unauthenticated_and_foreign_requests_never_return_data() {
     assert!(!body.contains(SECRET_VALUE), "secret leaked: {body}");
 
     // The owning agent still works, so the refusals above are not a blanket failure.
+    // The same route with the owner's token must succeed, with the value redacted.
+    let (status, body) = send(&client, &broker.base, Route::Use, Credential::Owner).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "owner refused: {body}");
+    assert!(body.contains("\"ok\":true"), "owner result: {body}");
+    assert!(
+        body.contains("[REDACTED]"),
+        "owner result not redacted: {body}"
+    );
+    assert!(!body.contains(SECRET_VALUE), "secret leaked: {body}");
+
     let (status, body) = send(&client, &broker.base, Route::Use, Credential::None).await;
     assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
     assert!(!body.contains(SECRET_VALUE));

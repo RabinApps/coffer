@@ -959,11 +959,16 @@ fn key_file_permission_edge_cases() {
         "0400 owner-read-only is accepted"
     );
 
+    // A runner that bypasses file permissions can open a 0000 file, and the
+    // group/other check then accepts it. Assert the refusal only when this
+    // process really cannot read the file.
     let k000 = make("k000", 0o000);
-    assert!(
-        import(&store, AGENT_A, &k000, &file, &keys.spk).is_err(),
-        "0000 unreadable"
-    );
+    if std::fs::File::open(&k000).is_err() {
+        assert!(
+            import(&store, AGENT_A, &k000, &file, &keys.spk).is_err(),
+            "0000 unreadable"
+        );
+    }
 
     let link600 = dir.path().join("link600");
     std::os::unix::fs::symlink(&k600, &link600).unwrap();
@@ -1044,10 +1049,10 @@ fn secret_key_swapped_to_world_readable_during_import_best_effort() {
         });
         for _ in 0..200 {
             match import(&dst, AGENT_A, &keys.sk, &file, &keys.spk) {
-                Ok(n) => {
-                    assert_eq!(n, 2);
-                    ok += 1;
-                }
+                // Checked after the swap worker stops: a panic here would
+                // leave the worker running and the scope would never return.
+                Ok(2) => ok += 1,
+                Ok(n) => other.push(format!("imported {n} records, expected 2")),
                 Err(e) if e.contains("must not be accessible") => mode_refused += 1,
                 Err(e) => other.push(e),
             }
@@ -1220,7 +1225,9 @@ fn cli_output_and_logs_do_not_leak_plaintext_or_keys() {
 
     // Log and file surfaces.
     for path in [&src.audit, &dst.audit, &export_path] {
-        captured.push(std::fs::read_to_string(path).unwrap_or_default());
+        let bytes =
+            std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        captured.push(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     let sk_body = sk_body(&sk);
@@ -1269,18 +1276,49 @@ fn cli_output_and_logs_do_not_leak_plaintext_or_keys() {
 
 /// Attack class: the export file itself is attacker-controlled. Reads are
 /// bounded by the file size, so a very large file must error rather than
-/// exhaust memory or panic. Uses a 2 MB file of valid base64 noise.
+/// exhaust memory or panic. The file is a complete three-part envelope whose
+/// ciphertext alone is over the limit, so only the size check can refuse it.
+/// A valid export of the same shape under the limit is the control.
 #[test]
 fn oversized_export_file_is_rejected_without_panic() {
     let dir = TempDir::new().unwrap();
     let keys = keypair(dir.path(), "r");
     let store = open_store(dir.path(), "dst");
-    let mut rng = StdRng::seed_from_u64(0x0B16_0003);
-    let body: String = (0..2 * 1024 * 1024)
-        .map(|_| B64URL[rng.gen_range(0..B64URL.len())] as char)
-        .collect();
-    let file = write_text(dir.path(), "big.txt", &format!("{PREFIX}{body}:AAAA\n"));
-    let result = import_checked("2 MB export", &store, AGENT_A, &keys.sk, &file, &keys.spk);
-    assert!(result.is_err());
+    let limit = export::MAX_EXPORT_BYTES as usize;
+    let body = "A".repeat(limit);
+    let file = write_text(
+        dir.path(),
+        "big.txt",
+        &format!("{PREFIX}AAAA:{body}:AAAA\n"),
+    );
+    let err = import_checked(
+        "over-limit export",
+        &store,
+        AGENT_A,
+        &keys.sk,
+        &file,
+        &keys.spk,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("byte limit"),
+        "expected the size error, got: {err}"
+    );
     assert!(summary(&store, AGENT_A).is_empty());
+
+    // Control: a real export under the limit is not refused for size.
+    let source = open_store(dir.path(), "src");
+    seed_two(&source, AGENT_A);
+    let ok_file = export_file(&source, AGENT_A, &keys, dir.path(), "small.txt");
+    assert_eq!(
+        import_checked(
+            "valid export",
+            &store,
+            AGENT_A,
+            &keys.sk,
+            &ok_file,
+            &keys.spk
+        ),
+        Ok(2)
+    );
 }

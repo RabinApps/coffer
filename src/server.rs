@@ -69,6 +69,17 @@ fn auth_reason(headers: &HeaderMap) -> &'static str {
     }
 }
 
+/// Serializes every broker audit append. `audit::append` writes a record's body
+/// and its newline as separate calls, so concurrent appends could interleave
+/// into a corrupt JSON-lines log. Refusals are reachable without a token, so
+/// this lock is needed on every append, not only the refusal path.
+static AUDIT_APPEND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn append_audit(config: &crate::config::Config, event: Value) -> anyhow::Result<()> {
+    let _guard = AUDIT_APPEND.lock().await;
+    audit::append(config, event).await
+}
+
 /// Records a 401 before it is returned, so refused requests appear in the
 /// audit log. A failed write is logged but does not change the answer: the
 /// request is refused either way.
@@ -86,7 +97,7 @@ async fn refuse_unauthenticated(
         "http_status": StatusCode::UNAUTHORIZED.as_u16(),
         "status": "refused",
     });
-    if let Err(error) = audit::append(config, event).await {
+    if let Err(error) = append_audit(config, event).await {
         tracing::error!(%error, "audit write failed for refused request");
     }
     ApiError::unauthorized()
@@ -203,7 +214,7 @@ fn audit_field(input: &str) -> String {
 
 /// Writes one audit event. A write failure fails the request.
 async fn audit_or_fail(config: &crate::config::Config, event: Value) -> Result<(), ApiError> {
-    audit::append(config, event).await.map_err(|error| {
+    append_audit(config, event).await.map_err(|error| {
         tracing::error!(%error, "audit write failed; request refused");
         ApiError::internal()
     })

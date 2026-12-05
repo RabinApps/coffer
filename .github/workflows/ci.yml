@@ -66,10 +66,10 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
-      # Fails on any vulnerability. Advisories accepted for now are listed in
-      # .cargo/audit.toml.
+      # Fails on any vulnerability or warning (unmaintained, unsound, yanked).
+      # Advisories accepted for now are listed in .cargo/audit.toml.
       - name: Audit dependencies
-        run: cargo audit
+        run: cargo audit --deny warnings
 
   container:
     runs-on: blacksmith-8vcpu-ubuntu-2404

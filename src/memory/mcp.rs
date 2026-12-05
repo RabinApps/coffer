@@ -220,6 +220,24 @@ impl McpServer {
                 tracing::warn!("ignoring tools/call without an id; tool calls must be requests");
                 continue;
             }
+            // A present id must be a string or an integer. An explicit null is
+            // not a notification, so it is refused here, before any tool runs.
+            if method == "tools/call" {
+                if let Some(value) = &id {
+                    if !(value.is_string() || value.is_i64() || value.is_u64()) {
+                        write_message(
+                            &mut stdout,
+                            error(
+                                None,
+                                -32600,
+                                "invalid request: id must be a string or integer",
+                            ),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            }
             let mut close_session = false;
 
             let response = match method {

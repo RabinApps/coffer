@@ -219,6 +219,17 @@ fn kill_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: Option<u32>) {}
 
+/// Kills an exec action's process group when dropped. The request future is
+/// dropped when a client disconnects, which otherwise leaves the action's
+/// descendants running after its concurrency slot is released.
+struct KillGroupOnDrop(Option<u32>);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        kill_process_group(self.0.take());
+    }
+}
+
 pub async fn run_exec(
     action: &ActionSpec,
     fields: &BTreeMap<String, Value>,
@@ -282,6 +293,9 @@ pub async fn run_exec(
         .spawn()
         .map_err(|_| ActionFailure::failed("spawn"))?;
     let group_id = child.id();
+    // Armed until the timeout future resolves; a cancelled request drops it
+    // while armed and takes the descendants down with the child.
+    let mut group = KillGroupOnDrop(group_id);
     let stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -314,19 +328,22 @@ pub async fn run_exec(
         Ok::<_, std::io::Error>((status, stdout?, stderr?))
     };
 
-    let (status, (stdout_raw, stdout_overflow), (stderr_raw, stderr_overflow)) =
-        match tokio::time::timeout(deadline, run).await {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(_)) => return Err(ActionFailure::failed("exec")),
-            Err(_) => {
-                // Explicit kill: kill_on_drop would also do this, but a timed
-                // out child and its descendants should be gone before the
-                // response is sent.
-                kill_process_group(group_id);
-                let _ = child.start_kill();
-                return Err(ActionFailure::failed("exec_timeout"));
-            }
-        };
+    let outcome = tokio::time::timeout(deadline, run).await;
+    // The future resolved, so it was not cancelled. Disarm the guard; the
+    // timeout branch below kills the group explicitly.
+    group.0 = None;
+    let (status, (stdout_raw, stdout_overflow), (stderr_raw, stderr_overflow)) = match outcome {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(_)) => return Err(ActionFailure::failed("exec")),
+        Err(_) => {
+            // Explicit kill: kill_on_drop would also do this, but a timed
+            // out child and its descendants should be gone before the
+            // response is sent.
+            kill_process_group(group_id);
+            let _ = child.start_kill();
+            return Err(ActionFailure::failed("exec_timeout"));
+        }
+    };
 
     let (stdout, stdout_cut) = finish_text(&stdout_raw, stdout_overflow, redactor);
     let (stderr, stderr_cut) = finish_text(&stderr_raw, stderr_overflow, redactor);
@@ -345,11 +362,16 @@ mod tests {
     use crate::config::ConfigStore;
     use std::time::Instant;
 
-    /// True while a process with this pid exists. Signal 0 only checks.
+    /// True while a process with this pid exists and is not a zombie. Signal 0
+    /// alone also succeeds for an unreaped zombie, so the state is read too.
     #[cfg(unix)]
     fn process_alive(pid: libc::pid_t) -> bool {
-        // SAFETY: signal 0 performs the existence check and sends nothing.
-        unsafe { libc::kill(pid, 0) == 0 }
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
     }
 
     #[cfg(unix)]

@@ -330,12 +330,58 @@ struct Swap {
     existed: bool,
 }
 
+/// An exclusive lock on an install directory, held while binaries are staged,
+/// swapped and restored. Staging and `.previous` names are shared by every
+/// install into one directory, so two installs must not interleave.
+#[cfg(unix)]
+struct InstallLock {
+    /// Held open for the lock's lifetime; closing it releases the lock.
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl InstallLock {
+    fn acquire(install_dir: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let path = install_dir.join(".coffer-install.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open install lock {}", path.display()))?;
+        // SAFETY: the descriptor is valid for the lifetime of `file`, and
+        // flock has no memory-safety preconditions. The lock is released when
+        // the file is closed.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            bail!(
+                "another coffer install is running in {}",
+                install_dir.display()
+            );
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(not(unix))]
+struct InstallLock;
+
+#[cfg(not(unix))]
+impl InstallLock {
+    fn acquire(_install_dir: &Path) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
 /// Replace the binaries in `install_dir`. Every binary is staged first, so a
 /// failure while staging leaves all of them unchanged. The previous binaries
 /// are kept as `<name>.previous`. The install is all-or-nothing: if any swap
 /// fails, the binaries already replaced are restored before the error is
-/// returned.
+/// returned. The directory is locked for the whole operation, so a concurrent
+/// install fails fast instead of mixing binaries from two releases.
 pub fn install_binaries(new: &[PathBuf], install_dir: &Path) -> Result<()> {
+    let _lock = InstallLock::acquire(install_dir)?;
     let staged = stage_binaries(new, install_dir)?;
 
     let mut swapped = Vec::new();

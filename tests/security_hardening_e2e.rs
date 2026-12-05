@@ -83,14 +83,17 @@ impl Drop for Server {
 
 #[allow(clippy::zombie_processes)]
 async fn start_server(config: &Path, port: u16) -> Server {
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
-        .arg("--config")
-        .arg(config)
-        .env("RUST_LOG", "error")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn coffer-memory");
+    // Guarded at once, so a failed health probe below kills the process on panic.
+    let server = Server(
+        std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+            .arg("--config")
+            .arg(config)
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coffer-memory"),
+    );
 
     let client = reqwest::Client::new();
     for _ in 0..200 {
@@ -101,7 +104,7 @@ async fn start_server(config: &Path, port: u16) -> Server {
             .map(|response| response.status().is_success())
             .unwrap_or(false);
         if healthy {
-            return Server(child);
+            return server;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

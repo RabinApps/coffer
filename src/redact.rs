@@ -33,8 +33,13 @@ fn value_text(value: &Value) -> Option<String> {
 /// Refuses KV data whose values are too short to redact reliably. Short values
 /// match inside unrelated output, so they are rejected rather than used. Every
 /// scalar is checked, including numbers and booleans, which are echoed as text.
+/// Arrays and objects are not checked, so an empty `tags: []` does not refuse
+/// the whole record. Their JSON text is still redacted in full by `Redactor`.
 pub fn check_fields(fields: &BTreeMap<String, Value>) -> Result<(), String> {
     for (name, value) in fields {
+        if matches!(value, Value::Array(_) | Value::Object(_)) {
+            continue;
+        }
         let Some(text) = value_text(value) else {
             continue;
         };
@@ -187,6 +192,18 @@ mod tests {
         assert!(check_fields(&long_number).is_ok());
         let boolean = BTreeMap::from([("flag".to_string(), json!(true))]);
         assert!(check_fields(&boolean).is_ok());
+    }
+
+    #[test]
+    fn check_ignores_short_container_values() {
+        let containers = BTreeMap::from([
+            ("tags".to_string(), json!([])),
+            ("meta".to_string(), json!({})),
+            ("list".to_string(), json!(["ab"])),
+        ]);
+        assert!(check_fields(&containers).is_ok());
+        let short_scalar = BTreeMap::from([("pin".to_string(), json!("42"))]);
+        assert!(check_fields(&short_scalar).is_err());
     }
 
     #[test]

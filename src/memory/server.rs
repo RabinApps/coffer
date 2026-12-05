@@ -12,6 +12,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use hyper_util::service::TowerToHyperService;
+use rustls::NamedGroup;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -40,8 +41,6 @@ pub struct MemoryState {
     pub store: Arc<MemoryStore>,
     pub audit: super::audit::AuditLog,
     pub started: Instant,
-    /// True when the listener serves HTTPS with a hybrid key exchange.
-    pub https: bool,
 }
 
 impl MemoryState {
@@ -55,12 +54,36 @@ impl MemoryState {
             store,
             audit,
             started: Instant::now(),
-            https: false,
         }
     }
 }
 
-pub async fn health(State(state): State<MemoryState>) -> Json<Value> {
+/// The key-exchange group a TLS connection negotiated. Added to each HTTPS
+/// connection's requests after its handshake. Plain HTTP connections carry no
+/// value, so their absence means the transport is not TLS.
+#[derive(Clone, Copy, Debug)]
+pub struct TlsGroup(pub Option<NamedGroup>);
+
+/// Transport label for one connection: `http` without TLS, `https-hybrid` when
+/// this connection negotiated X25519MLKEM768, and `https` for a classical group.
+fn transport_of(tls: Option<TlsGroup>) -> &'static str {
+    match tls {
+        None => "http",
+        Some(TlsGroup(Some(NamedGroup::X25519MLKEM768))) => "https-hybrid",
+        Some(_) => "https",
+    }
+}
+
+pub async fn health(
+    State(state): State<MemoryState>,
+    tls: Option<Extension<TlsGroup>>,
+) -> Json<Value> {
+    let transport = transport_of(tls.map(|Extension(group)| group));
+    let transport_note = match transport {
+        "http" => "Transport is plaintext HTTP and is not post-quantum TLS; terminate TLS at a hybrid-PQ proxy.",
+        "https-hybrid" => "This connection negotiated TLS 1.3 with X25519MLKEM768.",
+        _ => "This connection negotiated TLS 1.3 with a classical key exchange, not post-quantum.",
+    };
     Json(json!({
         "ok": true,
         "service": "coffer-memory",
@@ -69,11 +92,11 @@ pub async fn health(State(state): State<MemoryState>) -> Json<Value> {
         "crypto": {
             "at_rest": super::crypto::SUITE,
             "at_rest_security_bits_pq": 128,
-            "transport": if state.https { "https-hybrid" } else { "http" },
+            "transport": transport,
             "export_kem": "mlkem768-x25519",
             "token_hash": "sha-512/256",
             "audit_chain": "sha-512",
-            "note": "At-rest AES-256 retains 128-bit security under Grover. Transport is plaintext HTTP and is not post-quantum TLS; terminate TLS at a hybrid-PQ proxy. Memory exports are sealed with HPKE (X25519 + ML-KEM-768); the export KEM is a hybrid, not audited."
+            "note": format!("At-rest AES-256 retains 128-bit security under Grover. {transport_note} Memory exports are sealed with HPKE (X25519 + ML-KEM-768); the export KEM is a hybrid, not audited.")
         }
     }))
 }
@@ -501,12 +524,11 @@ pub async fn serve(
 /// from `serve` so tests can bind an ephemeral port.
 pub async fn serve_listener(
     listener: TcpListener,
-    mut state: MemoryState,
+    state: MemoryState,
     tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
-    state.https = tls.is_some();
     let app = router(state);
 
     match tls {
@@ -535,6 +557,11 @@ pub const MAX_TLS_CONNECTIONS: usize = 256;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause after a failed accept so exhaustion (e.g. out of file descriptors) does not spin the CPU.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// Longest a connection may stay open, from the start of protocol detection to
+/// its close. Each connection holds one of `MAX_TLS_CONNECTIONS` permits, so
+/// this bounds how long a silent socket, an idle HTTP/2 connection, or a stalled
+/// request body can hold one. Clients that need longer reconnect.
+const CONNECTION_MAX_LIFETIME: Duration = Duration::from_secs(60);
 
 /// Accepts connections until `shutdown`, serving each with the hyper HTTP/1
 /// builder so the header-read timeout applies on both plain and TLS listeners.
@@ -566,9 +593,7 @@ async fn serve_connections(
                     continue;
                 };
                 let acceptor = acceptor.clone();
-                let service = TowerToHyperService::new(
-                    app.clone().layer(Extension(ConnectInfo(peer))),
-                );
+                let app = app.clone();
                 let watcher = graceful.watcher();
                 tokio::spawn(async move {
                     // Held until the connection ends, so the cap counts handshakes too.
@@ -580,6 +605,14 @@ async fn serve_connections(
                                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
                             match handshake.await {
                                 Ok(Ok(tls)) => {
+                                    // The group is known only after the handshake, so it is
+                                    // attached per connection rather than per listener.
+                                    let group = tls
+                                        .get_ref()
+                                        .1
+                                        .negotiated_key_exchange_group()
+                                        .map(|group| group.name());
+                                    let service = connection_service(&app, peer, Some(TlsGroup(group)));
                                     serve_one(watcher, TokioIo::new(tls), service, peer).await;
                                 }
                                 Ok(Err(error)) => {
@@ -588,7 +621,10 @@ async fn serve_connections(
                                 Err(_) => tracing::debug!(%peer, "tls handshake timed out"),
                             }
                         }
-                        None => serve_one(watcher, TokioIo::new(stream), service, peer).await,
+                        None => {
+                            let service = connection_service(&app, peer, None);
+                            serve_one(watcher, TokioIo::new(stream), service, peer).await;
+                        }
                     }
                 });
             }
@@ -607,6 +643,20 @@ async fn serve_connections(
     Ok(())
 }
 
+/// The router for one connection: the peer address, plus the TLS group when the
+/// connection is HTTPS.
+fn connection_service(
+    app: &Router,
+    peer: SocketAddr,
+    tls: Option<TlsGroup>,
+) -> TowerToHyperService<Router> {
+    let mut router = app.clone().layer(Extension(ConnectInfo(peer)));
+    if let Some(group) = tls {
+        router = router.layer(Extension(group));
+    }
+    TowerToHyperService::new(router)
+}
+
 async fn serve_one<I>(
     watcher: Watcher,
     io: TokioIo<I>,
@@ -623,8 +673,12 @@ async fn serve_one<I>(
     let connection = builder
         .serve_connection_with_upgrades(io, service)
         .into_owned();
-    if let Err(error) = watcher.watch(connection).await {
-        tracing::debug!(%peer, %error, "connection closed with error");
+    // The lifetime bound covers protocol detection, HTTP/2 idle time and body
+    // stalls, which the HTTP/1 header timeout does not reach.
+    match tokio::time::timeout(CONNECTION_MAX_LIFETIME, watcher.watch(connection)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%peer, %error, "connection closed with error"),
+        Err(_) => tracing::debug!(%peer, "connection exceeded its lifetime; closed"),
     }
 }
 
