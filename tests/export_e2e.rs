@@ -157,26 +157,45 @@ fn count(install: &Install, agent: &str) -> i64 {
     open_store(install).count(agent).unwrap()
 }
 
-/// Generate a recipient key pair with the CLI; returns (secret, public).
-fn recipient_keys(dir: &Path, name: &str, config: &Path) -> (PathBuf, PathBuf) {
-    let secret = dir.join(format!("{name}.secret"));
-    let public = dir.join(format!("{name}.public"));
+/// The four files written by `export-keygen`.
+struct KeyFiles {
+    secret: PathBuf,
+    public: PathBuf,
+    sign_secret: PathBuf,
+    sign_public: PathBuf,
+}
+
+/// Generate a recipient key pair and a sender signing key pair with the CLI.
+fn key_files(dir: &Path, name: &str, config: &Path) -> KeyFiles {
+    let keys = KeyFiles {
+        secret: dir.join(format!("{name}.secret")),
+        public: dir.join(format!("{name}.public")),
+        sign_secret: dir.join(format!("{name}.sign-secret")),
+        sign_public: dir.join(format!("{name}.sign-public")),
+    };
     run_ok(
         config,
         &[
             "export-keygen",
             "--secret-out",
-            secret.to_str().unwrap(),
+            keys.secret.to_str().unwrap(),
             "--public-out",
-            public.to_str().unwrap(),
+            keys.public.to_str().unwrap(),
+            "--sign-secret-out",
+            keys.sign_secret.to_str().unwrap(),
+            "--sign-public-out",
+            keys.sign_public.to_str().unwrap(),
         ],
     );
     #[cfg(unix)]
-    set_mode(&secret, 0o600);
-    (secret, public)
+    {
+        set_mode(&keys.secret, 0o600);
+        set_mode(&keys.sign_secret, 0o600);
+    }
+    keys
 }
 
-fn export_agent(source: &Install, agent: &str, recipient: &Path, out: &Path) {
+fn export_agent(source: &Install, agent: &str, recipient: &Path, sign_key: &Path, out: &Path) {
     run_ok(
         &source.config,
         &[
@@ -185,29 +204,40 @@ fn export_agent(source: &Install, agent: &str, recipient: &Path, out: &Path) {
             agent,
             "--recipient",
             recipient.to_str().unwrap(),
+            "--sign-key",
+            sign_key.to_str().unwrap(),
             "--out",
             out.to_str().unwrap(),
         ],
     );
 }
 
-fn import_args<'a>(agent: &'a str, secret: &'a str, from: &'a str) -> [&'a str; 7] {
-    ["import", "--agent", agent, "--key", secret, "--from", from]
+fn import_args<'a>(
+    agent: &'a str,
+    secret: &'a str,
+    sender: &'a str,
+    from: &'a str,
+) -> [&'a str; 9] {
+    [
+        "import", "--agent", agent, "--key", secret, "--sender", sender, "--from", from,
+    ]
 }
 
-/// Flip one character in the middle of the `which` segment (0 = enc, 1 = ciphertext).
-/// The middle character is never the final, partially-filled base64 character,
-/// so the decoded bytes always change.
+/// Flip one character in the middle of the `which` segment (0 = enc,
+/// 1 = ciphertext, 2 = signature). The middle character is never the final,
+/// partially-filled base64 character, so the decoded bytes always change.
 fn tamper_segment(export: &str, which: usize) -> String {
     let body = export.trim().strip_prefix(EXPORT_PREFIX).unwrap();
-    let (enc, ct) = body.split_once(':').unwrap();
-    let mut segments = [enc.as_bytes().to_vec(), ct.as_bytes().to_vec()];
+    let mut segments: Vec<Vec<u8>> = body.split(':').map(|s| s.as_bytes().to_vec()).collect();
+    assert_eq!(segments.len(), 3, "export has three segments");
     let target = &mut segments[which];
     let index = target.len() / 2;
     target[index] = if target[index] == b'A' { b'B' } else { b'A' };
-    let enc = String::from_utf8(segments[0].clone()).unwrap();
-    let ct = String::from_utf8(segments[1].clone()).unwrap();
-    format!("{EXPORT_PREFIX}{enc}:{ct}\n")
+    let joined: Vec<String> = segments
+        .into_iter()
+        .map(|s| String::from_utf8(s).unwrap())
+        .collect();
+    format!("{EXPORT_PREFIX}{}\n", joined.join(":"))
 }
 
 #[test]
@@ -217,15 +247,21 @@ fn round_trip_via_cli() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
 
     let (status, _stdout, stderr) = run(
         &dest.config,
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             export_file.to_str().unwrap(),
         ),
     );
@@ -243,9 +279,14 @@ fn tampered_ciphertext_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     let original = std::fs::read_to_string(&export_file).unwrap();
     let tampered_file = dir.path().join("tampered.export");
     std::fs::write(&tampered_file, tamper_segment(&original, 1)).unwrap();
@@ -255,6 +296,7 @@ fn tampered_ciphertext_is_refused() {
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             tampered_file.to_str().unwrap(),
         ),
     );
@@ -270,9 +312,14 @@ fn tampered_enc_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     let original = std::fs::read_to_string(&export_file).unwrap();
     let tampered_file = dir.path().join("tampered.export");
     std::fs::write(&tampered_file, tamper_segment(&original, 0)).unwrap();
@@ -282,6 +329,7 @@ fn tampered_enc_is_refused() {
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             tampered_file.to_str().unwrap(),
         ),
     );
@@ -297,9 +345,14 @@ fn truncated_export_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     let original = std::fs::read_to_string(&export_file).unwrap();
     let truncated_file = dir.path().join("truncated.export");
     std::fs::write(&truncated_file, &original[..original.len() / 2]).unwrap();
@@ -309,6 +362,7 @@ fn truncated_export_is_refused() {
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             truncated_file.to_str().unwrap(),
         ),
     );
@@ -324,9 +378,14 @@ fn wrong_prefix_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     let original = std::fs::read_to_string(&export_file).unwrap();
     let body = original.trim().strip_prefix(EXPORT_PREFIX).unwrap();
     let wrong_file = dir.path().join("wrong-prefix.export");
@@ -341,6 +400,7 @@ fn wrong_prefix_is_refused() {
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             wrong_file.to_str().unwrap(),
         ),
     );
@@ -356,15 +416,21 @@ fn wrong_agent_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
 
     let (status, _stdout, stderr) = run(
         &dest.config,
         &import_args(
             AGENT_B,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             export_file.to_str().unwrap(),
         ),
     );
@@ -380,16 +446,23 @@ fn wrong_recipient_key_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (_secret_1, public_1) = recipient_keys(dir.path(), "recipient-1", &dest.config);
-    let (secret_2, _public_2) = recipient_keys(dir.path(), "recipient-2", &dest.config);
+    let first = key_files(dir.path(), "recipient-1", &dest.config);
+    let second = key_files(dir.path(), "recipient-2", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public_1, &export_file);
+    export_agent(
+        &source,
+        AGENT_A,
+        &first.public,
+        &first.sign_secret,
+        &export_file,
+    );
 
     let (status, _stdout, stderr) = run(
         &dest.config,
         &import_args(
             AGENT_A,
-            secret_2.to_str().unwrap(),
+            second.secret.to_str().unwrap(),
+            first.sign_public.to_str().unwrap(),
             export_file.to_str().unwrap(),
         ),
     );
@@ -406,9 +479,14 @@ fn world_readable_secret_is_refused() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     set_mode(&secret, 0o644);
 
     let (status, _stdout, stderr) = run(
@@ -416,6 +494,7 @@ fn world_readable_secret_is_refused() {
         &import_args(
             AGENT_A,
             secret.to_str().unwrap(),
+            sign_public.to_str().unwrap(),
             export_file.to_str().unwrap(),
         ),
     );
@@ -433,48 +512,53 @@ fn keygen_refuses_overwrite() {
     let dest = install(dir.path(), "dest");
     let secret = dir.path().join("recipient.secret");
     let public = dir.path().join("recipient.public");
-    let secret_arg = secret.to_str().unwrap();
-    let public_arg = public.to_str().unwrap();
+    let sign_secret = dir.path().join("recipient.sign-secret");
+    let sign_public = dir.path().join("recipient.sign-public");
+    let keygen = |force: bool| {
+        let mut args = vec![
+            "export-keygen",
+            "--secret-out",
+            secret.to_str().unwrap(),
+            "--public-out",
+            public.to_str().unwrap(),
+            "--sign-secret-out",
+            sign_secret.to_str().unwrap(),
+            "--sign-public-out",
+            sign_public.to_str().unwrap(),
+        ];
+        if force {
+            args.push("--force");
+        }
+        run(&dest.config, &args)
+    };
 
     run_ok(
         &dest.config,
         &[
             "export-keygen",
             "--secret-out",
-            secret_arg,
+            secret.to_str().unwrap(),
             "--public-out",
-            public_arg,
+            public.to_str().unwrap(),
+            "--sign-secret-out",
+            sign_secret.to_str().unwrap(),
+            "--sign-public-out",
+            sign_public.to_str().unwrap(),
         ],
     );
     let public_before = std::fs::read(&public).unwrap();
+    let sign_public_before = std::fs::read(&sign_public).unwrap();
 
-    let (status, _stdout, stderr) = run(
-        &dest.config,
-        &[
-            "export-keygen",
-            "--secret-out",
-            secret_arg,
-            "--public-out",
-            public_arg,
-        ],
-    );
+    let (status, _stdout, stderr) = keygen(false);
     assert!(!status.success(), "second keygen overwrote existing keys");
     assert!(stderr.contains("already exists"), "{stderr}");
     assert_eq!(std::fs::read(&public).unwrap(), public_before);
+    assert_eq!(std::fs::read(&sign_public).unwrap(), sign_public_before);
 
-    let (status, _stdout, stderr) = run(
-        &dest.config,
-        &[
-            "export-keygen",
-            "--secret-out",
-            secret_arg,
-            "--public-out",
-            public_arg,
-            "--force",
-        ],
-    );
+    let (status, _stdout, stderr) = keygen(true);
     assert!(status.success(), "forced keygen failed: {stderr}");
     assert_ne!(std::fs::read(&public).unwrap(), public_before);
+    assert_ne!(std::fs::read(&sign_public).unwrap(), sign_public_before);
 }
 
 #[test]
@@ -487,12 +571,18 @@ fn replay_is_idempotent_or_clean() {
     let dest = install(dir.path(), "dest");
     seed_source(&source);
 
-    let (secret, public) = recipient_keys(dir.path(), "recipient", &dest.config);
+    let KeyFiles {
+        secret,
+        public,
+        sign_secret,
+        sign_public,
+    } = key_files(dir.path(), "recipient", &dest.config);
     let export_file = dir.path().join("alex.export");
-    export_agent(&source, AGENT_A, &public, &export_file);
+    export_agent(&source, AGENT_A, &public, &sign_secret, &export_file);
     let args = import_args(
         AGENT_A,
         secret.to_str().unwrap(),
+        sign_public.to_str().unwrap(),
         export_file.to_str().unwrap(),
     );
 
@@ -509,4 +599,130 @@ fn replay_is_idempotent_or_clean() {
         );
     }
     assert_eq!(snapshot(&dest, AGENT_A), snapshot(&source, AGENT_A));
+}
+
+#[test]
+fn export_signed_by_another_sender_is_refused_with_zero_records() {
+    let dir = TempDir::new().unwrap();
+    let source = install(dir.path(), "source");
+    let dest = install(dir.path(), "dest");
+    seed_source(&source);
+
+    let real = key_files(dir.path(), "real-sender", &dest.config);
+    let mallory = key_files(dir.path(), "mallory", &dest.config);
+    let recipient = key_files(dir.path(), "recipient", &dest.config);
+    let export_file = dir.path().join("forged.export");
+    // Sealed to the right recipient, but signed by a key the importer does not trust.
+    export_agent(
+        &source,
+        AGENT_A,
+        &recipient.public,
+        &mallory.sign_secret,
+        &export_file,
+    );
+
+    let (status, _stdout, stderr) = run(
+        &dest.config,
+        &import_args(
+            AGENT_A,
+            recipient.secret.to_str().unwrap(),
+            real.sign_public.to_str().unwrap(),
+            export_file.to_str().unwrap(),
+        ),
+    );
+    assert!(
+        !status.success(),
+        "export signed by another sender was accepted"
+    );
+    assert!(stderr.contains("signature"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(count(&dest, AGENT_A), 0);
+}
+
+#[test]
+fn tampered_signature_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let source = install(dir.path(), "source");
+    let dest = install(dir.path(), "dest");
+    seed_source(&source);
+
+    let keys = key_files(dir.path(), "recipient", &dest.config);
+    let export_file = dir.path().join("alex.export");
+    export_agent(
+        &source,
+        AGENT_A,
+        &keys.public,
+        &keys.sign_secret,
+        &export_file,
+    );
+    let original = std::fs::read_to_string(&export_file).unwrap();
+    let tampered_file = dir.path().join("tampered-sig.export");
+    std::fs::write(&tampered_file, tamper_segment(&original, 2)).unwrap();
+
+    let (status, _stdout, stderr) = run(
+        &dest.config,
+        &import_args(
+            AGENT_A,
+            keys.secret.to_str().unwrap(),
+            keys.sign_public.to_str().unwrap(),
+            tampered_file.to_str().unwrap(),
+        ),
+    );
+    assert!(!status.success(), "tampered signature was accepted");
+    assert!(stderr.contains("signature"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(count(&dest, AGENT_A), 0);
+}
+
+#[test]
+fn import_without_the_correct_sender_key_fails() {
+    let dir = TempDir::new().unwrap();
+    let source = install(dir.path(), "source");
+    let dest = install(dir.path(), "dest");
+    seed_source(&source);
+
+    let keys = key_files(dir.path(), "recipient", &dest.config);
+    let other_sender = key_files(dir.path(), "other-sender", &dest.config);
+    let export_file = dir.path().join("alex.export");
+    export_agent(
+        &source,
+        AGENT_A,
+        &keys.public,
+        &keys.sign_secret,
+        &export_file,
+    );
+
+    // The right recipient secret, but the wrong sender public key.
+    let (status, _stdout, stderr) = run(
+        &dest.config,
+        &import_args(
+            AGENT_A,
+            keys.secret.to_str().unwrap(),
+            other_sender.sign_public.to_str().unwrap(),
+            export_file.to_str().unwrap(),
+        ),
+    );
+    assert!(
+        !status.success(),
+        "import succeeded under the wrong sender key"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(count(&dest, AGENT_A), 0);
+
+    // --sender is required: omitting it is a usage error, not a default.
+    let (status, _stdout, stderr) = run(
+        &dest.config,
+        &[
+            "import",
+            "--agent",
+            AGENT_A,
+            "--key",
+            keys.secret.to_str().unwrap(),
+            "--from",
+            export_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!status.success(), "import ran without --sender");
+    assert!(stderr.contains("--sender"), "{stderr}");
+    assert_eq!(count(&dest, AGENT_A), 0);
 }

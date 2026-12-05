@@ -73,34 +73,53 @@ enum Command {
     Check,
     /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
     Migrate,
-    /// Generate a hybrid post-quantum recipient key pair (X25519 + ML-KEM-768).
+    /// Generate a recipient key pair (X25519 + ML-KEM-768) and a sender
+    /// signing key pair (ML-DSA-65).
     ///
-    /// The secret file is mode 0600. Share only the public file.
+    /// Secret files are mode 0600. Share only the public files: the recipient
+    /// public key goes to exporters, the sender public key goes to importers.
     ExportKeygen {
+        /// Recipient secret key (decrypts exports). Keep private.
         #[arg(long, value_name = "PATH")]
         secret_out: PathBuf,
+        /// Recipient public key (given to the exporting machine).
         #[arg(long, value_name = "PATH")]
         public_out: PathBuf,
+        /// Sender signing secret key (signs exports). Keep private.
+        #[arg(long, value_name = "PATH")]
+        sign_secret_out: PathBuf,
+        /// Sender signing public key (given to the importing machine).
+        #[arg(long, value_name = "PATH")]
+        sign_public_out: PathBuf,
+        /// Overwrite existing files. Without it, existing files are refused.
         #[arg(long)]
         force: bool,
     },
-    /// Export one agent's memories, sealed to a recipient public key.
+    /// Export one agent's memories, sealed to a recipient public key and
+    /// signed with the sender's signing secret key.
     Export {
         #[arg(long)]
         agent: String,
-        /// Recipient public key from `export-keygen`.
+        /// Recipient public key from `export-keygen --public-out`.
         #[arg(long, value_name = "PATH")]
         recipient: PathBuf,
+        /// Sender signing secret key from `export-keygen --sign-secret-out`.
+        #[arg(long, value_name = "PATH")]
+        sign_key: PathBuf,
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
     },
-    /// Import a sealed export into one agent's scope.
+    /// Import a sealed export into one agent's scope. Refused unless the
+    /// signature verifies under --sender; nothing is written before that.
     Import {
         #[arg(long)]
         agent: String,
-        /// Recipient secret key from `export-keygen`.
+        /// Recipient secret key from `export-keygen --secret-out`.
         #[arg(long, value_name = "PATH")]
         key: PathBuf,
+        /// Sender signing public key from `export-keygen --sign-public-out`.
+        #[arg(long, value_name = "PATH")]
+        sender: PathBuf,
         #[arg(long, value_name = "PATH")]
         from: PathBuf,
     },
@@ -197,15 +216,25 @@ async fn main() -> Result<()> {
         Command::ExportKeygen {
             secret_out,
             public_out,
+            sign_secret_out,
+            sign_public_out,
             force,
         } => {
-            memory::export::generate_recipient_keys(&secret_out, &public_out, force)?;
+            memory::export::generate_recipient_keys(
+                &secret_out,
+                &public_out,
+                &sign_secret_out,
+                &sign_public_out,
+                force,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "secret_key": secret_out,
                     "public_key": public_out,
+                    "sign_secret_key": sign_secret_out,
+                    "sign_public_key": sign_public_out,
                 }))?
             );
             Ok(())
@@ -213,10 +242,12 @@ async fn main() -> Result<()> {
         Command::Export {
             agent,
             recipient,
+            sign_key,
             out,
         } => {
             let build = memory::build(&config_path)?;
-            let envelope = memory::export::export_agent(&build.store, &agent, &recipient)?;
+            let envelope =
+                memory::export::export_agent(&build.store, &agent, &recipient, &sign_key)?;
             std::fs::write(&out, envelope)
                 .with_context(|| format!("write export: {}", out.display()))?;
             build
@@ -233,9 +264,14 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Import { agent, key, from } => {
+        Command::Import {
+            agent,
+            key,
+            sender,
+            from,
+        } => {
             let build = memory::build(&config_path)?;
-            let written = memory::export::import_agent(&build.store, &agent, &key, &from)?;
+            let written = memory::export::import_agent(&build.store, &agent, &key, &from, &sender)?;
             build
                 .audit
                 .append(json!({
@@ -372,9 +408,27 @@ fn read_token_file(path: &std::path::Path) -> Result<String> {
             );
         }
     }
+    // Refuse oversized files before reading any content. The bounded read
+    // below also stops a file whose reported size is wrong.
+    const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+    let len = file.metadata()?.len();
+    if len > MAX_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "token file {} is {len} bytes; a token file may be at most {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
     let mut raw = String::new();
-    file.read_to_string(&mut raw)
+    (&mut file)
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
         .with_context(|| format!("read token file: {}", path.display()))?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "token file {} is larger than {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
     let token = raw.trim_end_matches(['\r', '\n']).to_string();
     if token.is_empty() {
         anyhow::bail!("token file {} is empty", path.display());

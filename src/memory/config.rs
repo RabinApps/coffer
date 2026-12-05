@@ -10,6 +10,8 @@ pub const SUPPORTED_SUITE: &str = "aes-256-gcm";
 pub const MAX_VALUE_BYTES_CAP: usize = 1_048_576;
 /// Largest allowed `limits.max_memories_per_agent`.
 pub const MAX_MEMORIES_PER_AGENT_CAP: i64 = 100_000;
+/// Largest allowed `limits.scan_limit`.
+pub const MAX_SCAN_LIMIT: i64 = 100_000;
 
 fn default_listen() -> String {
     "127.0.0.1".to_string()
@@ -169,10 +171,27 @@ impl MemoryConfig {
         if self.limits.scan_limit <= 0 {
             bail!("limits.scan_limit must be positive");
         }
+        if self.limits.scan_limit > MAX_SCAN_LIMIT {
+            bail!(
+                "limits.scan_limit is {} but may be at most {MAX_SCAN_LIMIT}",
+                self.limits.scan_limit
+            );
+        }
         if !self.allow_remote && !is_loopback(&self.listen) {
             bail!(
                 "listen is {:?} but allow_remote is false; bind 127.0.0.1 or set allow_remote",
                 self.listen
+            );
+        }
+        // `serve` binds `listen:port` from the config with the same parse, so
+        // refuse here whatever it would refuse to bind.
+        let bind = format!("{}:{}", self.listen, self.port);
+        if bind.parse::<std::net::SocketAddr>().is_err() {
+            bail!(
+                "listen {:?} with port {} is not a bare IP address; serve cannot bind {bind:?}. \
+                 Put only the address in listen, for example 0.0.0.0, and the port in port",
+                self.listen,
+                self.port
             );
         }
         if let Some(tls) = &self.tls {
@@ -346,6 +365,32 @@ mod tests {
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("max_memories_per_agent"), "{error}");
         config.limits.max_memories_per_agent = MAX_MEMORIES_PER_AGENT_CAP;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_scan_limit_above_cap() {
+        let mut config = config();
+        config.limits.scan_limit = MAX_SCAN_LIMIT + 1;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("scan_limit"), "{error}");
+        config.limits.scan_limit = i64::MAX;
+        assert!(config.validate().is_err());
+        config.limits.scan_limit = MAX_SCAN_LIMIT;
+        config.validate().unwrap();
+        // The default and the shipped example value stay valid.
+        config.limits = Limits::default();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn listen_must_be_a_bare_address_that_serve_can_bind() {
+        let mut config = config();
+        config.allow_remote = true;
+        config.listen = "0.0.0.0:80".to_string();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("not a bare IP address"), "{error}");
+        config.listen = "0.0.0.0".to_string();
         config.validate().unwrap();
     }
 
