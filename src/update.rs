@@ -394,6 +394,30 @@ pub async fn install_from(
     Ok(Outcome::Installed { version })
 }
 
+/// True when a binary at `path` belongs to a Homebrew install: it sits in a
+/// `Cellar` directory, or under the Homebrew prefix. Matches whole path
+/// components, so a file named `MyCellar` does not count.
+pub fn is_homebrew_path(path: &Path) -> bool {
+    let in_cellar = path.components().any(
+        |component| matches!(component, Component::Normal(name) if name == OsStr::new("Cellar")),
+    );
+    in_cellar || path.starts_with("/opt/homebrew") || path.starts_with("/usr/local/Homebrew")
+}
+
+/// True when the running `coffer` binary is Homebrew-managed. Checks the path
+/// as launched (the `/opt/homebrew/bin` symlink) and the resolved path (the
+/// Cellar file it points at).
+fn running_binary_is_homebrew() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let resolved = exe.canonicalize().unwrap_or_else(|_| exe.clone());
+    is_homebrew_path(&exe) || is_homebrew_path(&resolved)
+}
+
+const HOMEBREW_MESSAGE: &str =
+    "this coffer was installed by Homebrew; run `brew upgrade coffer` instead";
+
 /// Print the installed and latest versions. Makes no changes.
 pub async fn check() -> Result<()> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -403,7 +427,11 @@ pub async fn check() -> Result<()> {
     println!("installed: {current}");
     println!("latest:    {latest}");
     if latest > current {
-        println!("a newer release is available; run `coffer update install` to install it");
+        if running_binary_is_homebrew() {
+            println!("a newer release is available; run `brew upgrade coffer` to install it");
+        } else {
+            println!("a newer release is available; run `coffer update install` to install it");
+        }
     } else {
         println!("coffer is up to date");
     }
@@ -415,6 +443,11 @@ pub async fn check() -> Result<()> {
 pub async fn install(requested: Option<&str>, allow_downgrade: bool) -> Result<()> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let requested = requested.map(Version::parse).transpose()?;
+    if running_binary_is_homebrew() {
+        // Homebrew owns these files; replacing them would leave its records
+        // and `brew upgrade` out of step with what is on disk.
+        bail!("{HOMEBREW_MESSAGE}");
+    }
     let exe = std::env::current_exe().context("locate the running coffer binary")?;
     let install_dir = exe
         .parent()
@@ -441,6 +474,39 @@ mod tests {
         assert!(Version::parse("0.2").is_err());
         assert!(Version::parse("0.2.0-rc1").is_err());
         assert!(Version::parse("0.10.0").unwrap() > Version::parse("0.9.9").unwrap());
+    }
+
+    #[test]
+    fn recognises_homebrew_paths() {
+        // Apple silicon and Intel prefixes, and Linuxbrew.
+        assert!(is_homebrew_path(Path::new(
+            "/opt/homebrew/Cellar/coffer/0.2.1/bin/coffer"
+        )));
+        assert!(is_homebrew_path(Path::new(
+            "/usr/local/Cellar/coffer/0.2.1/bin/coffer"
+        )));
+        assert!(is_homebrew_path(Path::new(
+            "/home/linuxbrew/.linuxbrew/Cellar/coffer/0.2.1/bin/coffer"
+        )));
+        // The symlink as launched from the prefix's bin directory.
+        assert!(is_homebrew_path(Path::new("/opt/homebrew/bin/coffer")));
+        assert!(is_homebrew_path(Path::new(
+            "/usr/local/Homebrew/bin/coffer"
+        )));
+    }
+
+    #[test]
+    fn ordinary_install_paths_are_not_homebrew() {
+        assert!(!is_homebrew_path(Path::new("/usr/local/bin/coffer")));
+        assert!(!is_homebrew_path(Path::new("/home/alex/.local/bin/coffer")));
+        assert!(!is_homebrew_path(Path::new("/Users/alex/bin/coffer")));
+        // "Cellar" only as part of a name is not a Cellar directory.
+        assert!(!is_homebrew_path(Path::new(
+            "/Users/alex/bin/MyCellar/coffer"
+        )));
+        assert!(!is_homebrew_path(Path::new(
+            "/Users/alex/Cellarhouse/coffer"
+        )));
     }
 
     #[test]

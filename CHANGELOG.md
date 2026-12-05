@@ -17,6 +17,17 @@ All notable changes to this project are documented here. The format follows
 - Release archives carry GitHub build provenance attestations.
 - Dependabot opens weekly, grouped update PRs for Cargo dependencies and
   GitHub Actions.
+- Homebrew formula in `Formula/coffer.rb`. Add the tap with
+  `brew tap RabinApps/coffer https://github.com/RabinApps/coffer`, then run
+  `brew install RabinApps/coffer/coffer`. It installs `coffer` and
+  `coffer-memory` from the release archives, which are checked against their
+  published SHA-256.
+
+### Changed
+
+- `coffer update install` refuses to run when the binary is managed by
+  Homebrew (under a `Cellar` or the Homebrew prefix) and says to use
+  `brew upgrade coffer`. `coffer update check` gives the matching hint.
 
 ## [0.2.0] - 2026-12-05
 

@@ -50,6 +50,10 @@ yourself with:
 gh attestation verify coffer-v<version>-<target>.tar.gz --repo RabinApps/coffer
 ```
 
+Homebrew installs are updated with `brew upgrade coffer`. Homebrew checks the
+archive's SHA-256 but does not run `gh attestation verify`, so run the command
+above yourself if you need provenance for a Homebrew install.
+
 ## Deployment guidance
 
 - Bind to `127.0.0.1` unless you have a specific reason not to.

@@ -77,6 +77,19 @@ Each release on the [GitHub Releases page](https://github.com/RabinApps/coffer/r
 includes prebuilt `coffer` and `coffer-memory` binaries for macOS (Apple
 silicon and Intel) and Linux (x86_64), with a SHA-256 checksum for each archive.
 
+With Homebrew (macOS, or Linux on x86_64):
+
+```bash
+brew tap RabinApps/coffer https://github.com/RabinApps/coffer
+brew install RabinApps/coffer/coffer
+```
+
+The formula installs the same release archives as the manual steps below, with
+the SHA-256 checked by Homebrew. The tap URL is needed because this repository
+is not named `homebrew-*`.
+
+Or download the archive yourself:
+
 ```bash
 VERSION=0.2.0
 TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
@@ -100,6 +113,9 @@ Coffer never updates itself in the background. You run these commands yourself:
 coffer update check      # report the installed and latest versions; changes nothing
 coffer update install    # download, verify, and install the latest release
 ```
+
+If you installed with Homebrew, `coffer update install` refuses and points you to
+`brew upgrade coffer`, so Homebrew stays in charge of its own files.
 
 `install` refuses to proceed unless three things pass: the archive matches the
 published SHA-256, its build provenance is verified with `gh attestation verify`
