@@ -5,7 +5,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SUITE: &str = "aes-256-gcm";
 const ENVELOPE_PREFIX: &str = "coffer:v1";
@@ -40,7 +40,11 @@ impl Cipher {
 
         let mut key = [0u8; KEY_LEN];
         rand::rngs::OsRng.fill_bytes(&mut key);
-        let contents = format!("{KEY_PREFIX}:{SUITE}:{}\n", URL_SAFE_NO_PAD.encode(key));
+        // Zeroizing wipes the key text on every return path, not just success.
+        let contents = Zeroizing::new(format!(
+            "{KEY_PREFIX}:{SUITE}:{}\n",
+            URL_SAFE_NO_PAD.encode(key)
+        ));
         key.zeroize();
 
         if let Some(parent) = path.parent() {
@@ -51,8 +55,10 @@ impl Cipher {
 
         if exists {
             let backup = backup_path(path);
-            let old = std::fs::read(path)
-                .with_context(|| format!("read existing key file: {}", path.display()))?;
+            let old = Zeroizing::new(
+                std::fs::read(path)
+                    .with_context(|| format!("read existing key file: {}", path.display()))?,
+            );
             write_private_file(&backup, &old, true)
                 .with_context(|| format!("write key backup: {}", backup.display()))?;
             tracing::info!(backup = %backup.display(), "backed up existing key file");
@@ -78,8 +84,10 @@ impl Cipher {
     pub fn load(path: &Path) -> Result<Self> {
         check_permissions(path)?;
 
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read key file: {}", path.display()))?;
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read key file: {}", path.display()))?,
+        );
         let raw = raw.trim();
 
         let encoded = raw
@@ -87,23 +95,25 @@ impl Cipher {
             .or_else(|| raw.strip_prefix(&format!("{KEY_PREFIX}:")))
             .unwrap_or(raw);
 
-        let mut bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .or_else(|_| STANDARD.decode(encoded))
-            .context("decode key file (expected base64)")?;
+        let bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(encoded)
+                .or_else(|_| STANDARD.decode(encoded))
+                .context("decode key file (expected base64)")?,
+        );
         if bytes.len() != KEY_LEN {
-            let found = bytes.len();
-            bytes.zeroize();
             bail!(
-                "key file {} must contain exactly {KEY_LEN} bytes after decoding, found {found}",
-                path.display()
+                "key file {} must contain exactly {KEY_LEN} bytes after decoding, found {}",
+                path.display(),
+                bytes.len()
             );
         }
 
         let mut key = [0u8; KEY_LEN];
         key.copy_from_slice(&bytes);
-        bytes.zeroize();
-        Ok(Self { key })
+        let cipher = Self { key };
+        key.zeroize();
+        Ok(cipher)
     }
 
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<String> {

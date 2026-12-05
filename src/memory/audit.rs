@@ -31,6 +31,9 @@ struct Writer {
     anchor: PathBuf,
     head: String,
     file: File,
+    /// Set when an append could not be undone. The file may then hold an
+    /// entry the head does not name, so every later append is refused.
+    poisoned: bool,
 }
 
 /// The result of checking a log's hash chain.
@@ -69,6 +72,7 @@ impl AuditLog {
                 anchor,
                 head: verified.head,
                 file,
+                poisoned: false,
             })),
         })
     }
@@ -90,6 +94,9 @@ impl AuditLog {
 
 impl Writer {
     fn write(&mut self, mut event: Value) -> Result<()> {
+        if self.poisoned {
+            bail!("audit log is inconsistent after a failed write; restart and verify it");
+        }
         event["ts"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
         let canonical = serde_json::to_string(&event)?;
         let hash = chain_hash(&self.head, &canonical);
@@ -99,11 +106,38 @@ impl Writer {
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
 
-        self.file.write_all(line.as_bytes())?;
-        self.file.sync_data()?;
-        write_anchor(&self.anchor, &hash)?;
+        // Record the length first so a failure at any later step can be undone.
+        let previous_len = self.file.metadata()?.len();
+        let written = self
+            .file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.sync_data())
+            .map_err(anyhow::Error::from)
+            .and_then(|()| write_anchor(&self.anchor, &hash));
+        if let Err(error) = written {
+            return Err(self.roll_back(previous_len, error));
+        }
         self.head = hash;
         Ok(())
+    }
+
+    /// Truncate the log back to `length` after a failed append. The head was
+    /// not advanced, so the chain stays consistent with the anchor. If the
+    /// truncation itself fails, the writer is poisoned instead.
+    fn roll_back(&mut self, length: u64, error: anyhow::Error) -> anyhow::Error {
+        let rolled = self
+            .file
+            .set_len(length)
+            .and_then(|()| self.file.sync_data());
+        match rolled {
+            Ok(()) => error.context("audit entry was not recorded; the log was rolled back"),
+            Err(rollback) => {
+                self.poisoned = true;
+                error.context(format!(
+                    "audit entry could not be rolled back ({rollback}); the log is refused until it is verified"
+                ))
+            }
+        }
     }
 }
 
@@ -381,6 +415,37 @@ mod tests {
         let _first = AuditLog::open(&path).unwrap();
         let error = AuditLog::open(&path).err().expect("second open must fail");
         assert!(error.to_string().contains("in use"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn failed_anchor_write_rolls_back_and_chain_still_verifies() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        let audit = AuditLog::open(&path).unwrap();
+        append_n(&audit, 1).await;
+
+        // A directory at the anchor's temp path makes the anchor write fail.
+        let blocker = PathBuf::from(format!("{}.head.tmp", path.display()));
+        std::fs::create_dir(&blocker).unwrap();
+        let error = audit
+            .append(json!({"event": "save", "index": 1}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("rolled back"), "{error:#}");
+
+        // The refused entry is gone and the chain still matches the anchor.
+        assert_eq!(verify(&path).unwrap().entries, 1);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"index\":1"));
+
+        // Once the path is usable again, the next append chains correctly.
+        std::fs::remove_dir(&blocker).unwrap();
+        audit
+            .append(json!({"event": "save", "index": 2}))
+            .await
+            .unwrap();
+        assert_eq!(verify(&path).unwrap().entries, 2);
     }
 
     #[test]

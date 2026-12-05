@@ -1,10 +1,16 @@
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 use url::Url;
+
+/// Same shape as the placeholder syntax `render` accepts.
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
 
 fn default_listen() -> String {
     "127.0.0.1".to_string()
@@ -146,6 +152,41 @@ pub enum ActionSpec {
     },
 }
 
+/// Refuses a non-loopback listen address unless `allow_remote` is set. This is
+/// applied to the final bind address, so a `COFFER_LISTEN` override is checked
+/// the same way as the config file.
+pub fn check_listen_allowed(addr: &SocketAddr, allow_remote: bool) -> Result<()> {
+    if allow_remote || addr.ip().to_canonical().is_loopback() {
+        return Ok(());
+    }
+    bail!("listen address {addr} is not a loopback address; set allow_remote to true to bind it")
+}
+
+/// Refuses an exec action that puts a secret placeholder and an agent-chosen
+/// `{{param.*}}` placeholder in the same action. The agent could then pick
+/// text that lands next to the secret in argv or stdin.
+fn reject_secret_with_param(arguments: &[&String]) -> Result<()> {
+    let mut has_secret = false;
+    let mut has_param = false;
+    for text in arguments {
+        for captures in PLACEHOLDER.captures_iter(text) {
+            let key = &captures[1];
+            if key.starts_with("param.") {
+                has_param = true;
+            } else if key == "value" || key == "username" || key.starts_with("field.") {
+                has_secret = true;
+            }
+        }
+    }
+    if has_secret && has_param {
+        bail!(
+            "exec action combines a secret placeholder with a parameter placeholder; \
+             an agent-chosen parameter could sit next to the secret in argv or stdin"
+        );
+    }
+    Ok(())
+}
+
 /// Checks a configured timeout: finite, positive, and at most the maximum.
 pub fn validate_timeout(timeout: f64) -> Result<()> {
     if !timeout.is_finite() || timeout <= 0.0 {
@@ -192,7 +233,10 @@ impl ActionSpec {
                 }
             }
             ActionSpec::Exec {
-                command, timeout, ..
+                command,
+                stdin,
+                timeout,
+                ..
             } => {
                 let program = command.first().context("command cannot be empty")?;
                 // Parameters may fill arguments, never the program itself.
@@ -203,6 +247,9 @@ impl ActionSpec {
                 if program.is_empty() {
                     bail!("command[0] cannot be empty");
                 }
+                let mut templates: Vec<&String> = command[1..].iter().collect();
+                templates.extend(stdin.iter());
+                reject_secret_with_param(&templates)?;
                 validate_timeout(*timeout)?;
             }
         }
@@ -551,5 +598,42 @@ mod tests {
                 },
             );
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_secret_and_param_placeholders_in_one_exec_argv() {
+        let config = with_action(exec(&["/bin/echo", "{{value}}", "{{param.x}}"], 30.0));
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("secret placeholder"), "{error}");
+    }
+
+    #[test]
+    fn rejects_secret_and_param_placeholders_across_argv_and_stdin() {
+        let mut action = exec(&["/bin/cat", "{{field.account}}"], 30.0);
+        if let ActionSpec::Exec { stdin, .. } = &mut action {
+            *stdin = Some("{{param.msg}}".to_string());
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn accepts_secret_only_or_param_only_exec_actions() {
+        with_action(exec(&["/bin/echo", "{{value}}"], 30.0))
+            .validate()
+            .unwrap();
+        with_action(exec(&["/bin/echo", "{{param.x}}"], 30.0))
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn check_listen_allowed_refuses_non_loopback_without_allow_remote() {
+        let any: SocketAddr = "0.0.0.0:8300".parse().unwrap();
+        assert!(check_listen_allowed(&any, false).is_err());
+        check_listen_allowed(&any, true).unwrap();
+        let loopback: SocketAddr = "127.0.0.1:8300".parse().unwrap();
+        check_listen_allowed(&loopback, false).unwrap();
+        let v6_loopback: SocketAddr = "[::1]:8300".parse().unwrap();
+        check_listen_allowed(&v6_loopback, false).unwrap();
     }
 }

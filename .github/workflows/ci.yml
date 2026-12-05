@@ -6,6 +6,8 @@ on:
     branches: [main]
   schedule:
     - cron: "0 3 * * *"
+    # Weekly dependency audit (Mondays), run by the audit job only.
+    - cron: "30 3 * * 1"
 
 permissions:
   contents: read
@@ -18,8 +20,9 @@ jobs:
         with:
           # trimtest compares against the base ref, so the history is required.
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (this action publishes no tags)
         with:
           components: rustfmt, clippy
 
@@ -30,9 +33,16 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Install trimtest
+        env:
+          TRIMTEST_VERSION: v0.1.4
+          # SHA-256 of install.sh at TRIMTEST_VERSION. Update it together with the version.
+          TRIMTEST_INSTALL_SHA256: cef270a4145805e667ca7e4adde567a27cf99169fdffc6ba0f92c6ee7190e669
         run: |
-          curl -fsSL https://raw.githubusercontent.com/RabinApps/trimtest/v0.1.4/install.sh \
-            | TRIMTEST_VERSION=v0.1.4 sh
+          set -eu
+          installer="$RUNNER_TEMP/trimtest-install.sh"
+          curl -fsSL "https://raw.githubusercontent.com/RabinApps/trimtest/${TRIMTEST_VERSION}/install.sh" -o "$installer"
+          echo "${TRIMTEST_INSTALL_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer"
 
       - name: Affected tests (pull request)
         if: github.event_name == 'pull_request'
@@ -42,10 +52,31 @@ jobs:
         if: github.event_name != 'pull_request'
         run: trimtest run --full --timeout 1800
 
+  audit:
+    # Runs on pull requests and pushes, and on the weekly schedule only.
+    if: github.event_name != 'schedule' || github.event.schedule == '30 3 * * 1'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (this action publishes no tags)
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      # Fails on any vulnerability. Advisories accepted for now are listed in
+      # .cargo/audit.toml.
+      - name: Audit dependencies
+        run: cargo audit
+
   container:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build container
         run: docker build -t coffer:ci .
       - name: Container smoke test

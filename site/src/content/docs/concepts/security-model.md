@@ -34,7 +34,9 @@ sidebar:
   Anyone who can read Coffer's token file or the memory key file can read secrets.
 - **A compromised OpenBao.** Coffer trusts OpenBao's responses.
 - **Secrets in `argv`.** A secret passed as a command-line argument is visible to
-  other processes running as the same local user. Prefer `http` actions or stdin.
+  other local users through `ps` (and `/proc/<pid>/cmdline` on Linux) for as long
+  as the command runs. Coffer does not hide it. Prefer `http` actions or stdin.
+  See the warning in [Actions](/reference/actions/#exec).
 - **Transport.** Coffer listens on loopback by default. Its HTTP transport is not
   post-quantum TLS. See [Post-quantum posture](/security/post-quantum/).
 - **Login flows.** Coffer does not yet manage session cookies or multi-step

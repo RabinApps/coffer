@@ -23,8 +23,14 @@ pub const GITHUB_API: &str = "https://api.github.com";
 
 /// Largest download accepted, for the archive or its checksum file.
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
-/// Largest single binary accepted after decompression.
+/// Largest single binary accepted after decompression. No archive entry may
+/// declare more than this, whether or not it is a binary.
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest total decompressed size accepted for a release archive. Every
+/// entry counts, including the ones that are skipped.
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// The workflow that builds and attests release archives.
+const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
 /// Binaries an archive must contain to be installed.
 const BINARIES: &[&str] = &["coffer", "coffer-memory"];
 /// Hosts that redirects may reach. Anything else stops the download.
@@ -191,11 +197,40 @@ fn safe_relative_path(path: &Path) -> bool {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
+/// Counts decompressed bytes and fails once more than `limit` have been read.
+struct CappedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(count as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::other(format!(
+                "release archive decompresses to more than {} bytes",
+                self.limit
+            )));
+        }
+        Ok(count)
+    }
+}
+
 /// Extract the `coffer` and `coffer-memory` binaries from a release archive
-/// into `dest`. Refuses absolute paths, `..`, links, and archives that lack
-/// either binary.
+/// into `dest`. Refuses absolute paths, `..`, links, oversized archives or
+/// entries, and archives that lack either binary.
 pub fn extract_binaries(archive: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
-    let decoder = flate2::read::GzDecoder::new(archive);
+    extract_binaries_limited(archive, dest, MAX_ARCHIVE_BYTES)
+}
+
+fn extract_binaries_limited(archive: &[u8], dest: &Path, limit: u64) -> Result<Vec<PathBuf>> {
+    let decoder = CappedReader {
+        inner: flate2::read::GzDecoder::new(archive),
+        read: 0,
+        limit,
+    };
     let mut tar = tar::Archive::new(decoder);
     let mut found: Vec<PathBuf> = Vec::new();
 
@@ -207,6 +242,13 @@ pub fn extract_binaries(archive: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
             .into_owned();
         if !safe_relative_path(&path) {
             bail!("archive entry has an unsafe path: {}", path.display());
+        }
+        if entry.size() > MAX_BINARY_BYTES {
+            bail!(
+                "archive entry {} declares {} bytes, more than {MAX_BINARY_BYTES}",
+                path.display(),
+                entry.size()
+            );
         }
         let kind = entry.header().entry_type();
         if kind.is_dir() {
@@ -251,11 +293,17 @@ pub fn extract_binaries(archive: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Check build provenance with the `gh` CLI. There is no way to skip this.
-pub fn verify_attestation(archive: &Path) -> Result<()> {
+/// The archive must come from the release workflow, built from the tag for
+/// `version`.
+pub fn verify_attestation(archive: &Path, version: Version) -> Result<()> {
+    let signer = format!("{REPO}/{RELEASE_WORKFLOW}");
+    let source_ref = format!("refs/tags/v{version}");
     let output = Command::new("gh")
         .args(["attestation", "verify"])
         .arg(archive)
         .args(["--repo", REPO])
+        .args(["--signer-workflow", &signer])
+        .args(["--source-ref", &source_ref])
         .output()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -274,33 +322,108 @@ pub fn verify_attestation(archive: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A binary that has been replaced in the install directory.
+struct Swap {
+    name: String,
+    /// Whether a binary of this name existed before. If so its copy is at
+    /// `<name>.previous`; if not, the new binary has to be removed on rollback.
+    existed: bool,
+}
+
 /// Replace the binaries in `install_dir`. Every binary is staged first, so a
-/// failure to write one leaves all of them unchanged. The previous binaries
-/// are kept as `<name>.previous`.
+/// failure while staging leaves all of them unchanged. The previous binaries
+/// are kept as `<name>.previous`. The install is all-or-nothing: if any swap
+/// fails, the binaries already replaced are restored before the error is
+/// returned.
 pub fn install_binaries(new: &[PathBuf], install_dir: &Path) -> Result<()> {
-    let mut staged = Vec::new();
+    let staged = stage_binaries(new, install_dir)?;
+
+    let mut swapped = Vec::new();
+    for (name, stage) in &staged {
+        if let Err(error) = swap_in(name, stage, install_dir, &mut swapped) {
+            for (_, stage) in &staged {
+                // Staged files that were already swapped no longer exist.
+                let _ = std::fs::remove_file(stage);
+            }
+            return Err(match restore(&swapped, install_dir) {
+                Ok(()) => error.context("install failed; the previous binaries were restored"),
+                Err(restore_error) => error.context(format!(
+                    "install failed and restoring the previous binaries also failed: {restore_error:#}"
+                )),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn stage_binaries(new: &[PathBuf], install_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut staged: Vec<(String, PathBuf)> = Vec::new();
     for source in new {
         let name = source
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or_else(|| anyhow!("invalid binary name"))?;
         let stage = install_dir.join(format!(".{name}.new"));
-        std::fs::copy(source, &stage)
-            .with_context(|| format!("stage {name} in {}", install_dir.display()))?;
-        set_executable(&stage)?;
+        let written = std::fs::copy(source, &stage)
+            .with_context(|| format!("stage {name} in {}", install_dir.display()))
+            .and_then(|_| set_executable(&stage));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&stage);
+            for (_, stage) in &staged {
+                let _ = std::fs::remove_file(stage);
+            }
+            return Err(error);
+        }
         staged.push((name.to_string(), stage));
     }
+    Ok(staged)
+}
 
-    for (name, stage) in staged {
-        let target = install_dir.join(&name);
-        if target.exists() {
-            let previous = install_dir.join(format!("{name}.previous"));
-            std::fs::copy(&target, &previous).with_context(|| format!("keep previous {name}"))?;
-        }
-        std::fs::rename(&stage, &target)
-            .with_context(|| format!("replace {}", target.display()))?;
+/// Move one staged binary over its target. The swap is recorded only after
+/// the rename succeeds, so a failed swap is never left unrecorded.
+fn swap_in(name: &str, stage: &Path, install_dir: &Path, swapped: &mut Vec<Swap>) -> Result<()> {
+    let target = install_dir.join(name);
+    let existed = target.exists();
+    if existed {
+        let previous = install_dir.join(format!("{name}.previous"));
+        std::fs::copy(&target, &previous).with_context(|| format!("keep previous {name}"))?;
     }
+    std::fs::rename(stage, &target).with_context(|| format!("replace {}", target.display()))?;
+    swapped.push(Swap {
+        name: name.to_string(),
+        existed,
+    });
     Ok(())
+}
+
+/// Put back every binary in `swapped`, newest first, from its `.previous`
+/// copy, or remove it if there was none. Tries every entry and reports all
+/// the ones that could not be restored.
+fn restore(swapped: &[Swap], install_dir: &Path) -> Result<()> {
+    let mut failures = Vec::new();
+    for swap in swapped.iter().rev() {
+        let target = install_dir.join(&swap.name);
+        let result = if swap.existed {
+            let previous = install_dir.join(format!("{}.previous", swap.name));
+            let temp = install_dir.join(format!(".{}.restore", swap.name));
+            let copied =
+                std::fs::copy(&previous, &temp).and_then(|_| std::fs::rename(&temp, &target));
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            copied
+        } else {
+            std::fs::remove_file(&target)
+        };
+        if let Err(error) = result {
+            failures.push(format!("{}: {error}", swap.name));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("could not restore {}", failures.join("; "))
+    }
 }
 
 #[cfg(unix)]
@@ -384,7 +507,7 @@ pub async fn install_from(
     let work = TempDir::create()?;
     let archive_path = work.0.join(&archive);
     std::fs::write(&archive_path, &archive_bytes).context("write archive")?;
-    verify_attestation(&archive_path)?;
+    verify_attestation(&archive_path, version)?;
 
     let extract_dir = work.0.join("extract");
     std::fs::create_dir(&extract_dir).context("create extract directory")?;
@@ -433,6 +556,8 @@ pub async fn install(requested: Option<&str>, allow_downgrade: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The module's own `TempDir` (a work directory) shadows the glob import.
+    use tempfile::TempDir;
 
     #[test]
     fn parses_and_orders_versions() {
@@ -487,6 +612,114 @@ mod tests {
         assert!(safe_relative_path(Path::new("./coffer")));
         assert!(!safe_relative_path(Path::new("/etc/coffer")));
         assert!(!safe_relative_path(Path::new("dir/../../coffer")));
+    }
+
+    fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *body).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn oversized_archive_is_refused_before_binaries_are_extracted() {
+        // A large non-binary entry comes before the binary. The limit is
+        // checked as the entry is read, so extraction stops before `coffer`.
+        let junk = vec![0u8; 4096];
+        let archive = tar_gz(&[
+            ("coffer-v0.2.0-x/data.bin", &junk),
+            ("coffer-v0.2.0-x/coffer", b"fake"),
+            ("coffer-v0.2.0-x/coffer-memory", b"fake"),
+        ]);
+
+        let dir = TempDir::new().unwrap();
+        let error = extract_binaries_limited(&archive, dir.path(), 1024).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("decompresses to more than 1024 bytes"),
+            "{message}"
+        );
+        assert!(!dir.path().join("coffer").exists());
+
+        // The same archive is accepted under the real limit.
+        let extracted = extract_binaries_limited(&archive, dir.path(), MAX_ARCHIVE_BYTES).unwrap();
+        assert_eq!(extracted.len(), 2);
+    }
+
+    #[test]
+    fn oversized_declared_entry_is_refused_without_reading_it() {
+        // A header that declares more than the per-entry cap, with no data
+        // behind it. The declared size is checked before the body is read.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("coffer-v0.2.0-x/data.bin").unwrap();
+        header.set_size(MAX_BINARY_BYTES + 1);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &raw).unwrap();
+        let archive = encoder.finish().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let error = extract_binaries(&archive, dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("declares"), "{error:#}");
+    }
+
+    #[test]
+    fn failed_install_restores_binaries_already_replaced() {
+        let source = TempDir::new().unwrap();
+        let install = TempDir::new().unwrap();
+        let new_coffer = source.path().join("coffer");
+        let new_memory = source.path().join("coffer-memory");
+        std::fs::write(&new_coffer, b"new coffer").unwrap();
+        std::fs::write(&new_memory, b"new memory").unwrap();
+        std::fs::write(install.path().join("coffer"), b"old coffer").unwrap();
+        std::fs::write(install.path().join("coffer-memory"), b"old memory").unwrap();
+        // Backing up the second binary fails: a directory sits where its copy goes.
+        std::fs::create_dir(install.path().join("coffer-memory.previous")).unwrap();
+
+        let error = install_binaries(&[new_coffer.clone(), new_memory.clone()], install.path())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("previous binaries were restored"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read(install.path().join("coffer")).unwrap(),
+            b"old coffer"
+        );
+        assert_eq!(
+            std::fs::read(install.path().join("coffer-memory")).unwrap(),
+            b"old memory"
+        );
+        assert!(!install.path().join(".coffer.new").exists());
+        assert!(!install.path().join(".coffer-memory.new").exists());
+    }
+
+    #[test]
+    fn failed_install_removes_binaries_that_did_not_exist_before() {
+        let source = TempDir::new().unwrap();
+        let install = TempDir::new().unwrap();
+        let new_coffer = source.path().join("coffer");
+        let new_memory = source.path().join("coffer-memory");
+        std::fs::write(&new_coffer, b"new coffer").unwrap();
+        std::fs::write(&new_memory, b"new memory").unwrap();
+        std::fs::write(install.path().join("coffer-memory"), b"old memory").unwrap();
+        std::fs::create_dir(install.path().join("coffer-memory.previous")).unwrap();
+
+        assert!(install_binaries(&[new_coffer, new_memory], install.path()).is_err());
+        assert!(!install.path().join("coffer").exists());
+        assert_eq!(
+            std::fs::read(install.path().join("coffer-memory")).unwrap(),
+            b"old memory"
+        );
     }
 
     #[test]

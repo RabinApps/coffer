@@ -1,0 +1,11 @@
+# cargo-audit configuration. Only the advisories below are accepted; anything
+# else fails the audit job in .github/workflows/ci.yml.
+[advisories]
+ignore = [
+    # Inherited from main and tracked for removal: libsqlite3-sys via the bundled
+    # SQLite (CVE-2026-119375). Remove once rusqlite/libsqlite3-sys is updated.
+    "RUSTSEC-2026-0459",
+    # Inherited from main and tracked for removal: chrono is unmaintained
+    # (warning, not a vulnerability). Remove once chrono is replaced or updated.
+    "RUSTSEC-2026-0543",
+]

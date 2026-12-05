@@ -2,14 +2,15 @@ use super::auth::{allows_namespace, authenticate};
 use super::config::{validate_namespace, MemoryConfig, MemoryConfigStore};
 use super::store::{ListFilter, MemoryStore, SaveInput, StoreError};
 use crate::error::ApiError;
+use crate::server::PeerAddr;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
-use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,8 +18,21 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+
+/// Longest search query written to the audit log, in characters. The same cap
+/// the broker applies to agent-supplied names. Longer queries still search;
+/// only the audit copy is cut short.
+const AUDIT_FIELD_CHARS: usize = 128;
+
+/// Largest `offset + limit` a list request may ask for: how many matching rows
+/// one search may pass over or return. Bounds how deep a single request pages
+/// into the store. It does not bound rows examined when a query matches
+/// sparsely; that needs a limit inside the store.
+pub const MAX_SEARCH_SCAN: usize = 10_000;
 
 #[derive(Clone)]
 pub struct MemoryState {
@@ -121,17 +135,72 @@ pub fn check_value_size(value: &Value, max_bytes: usize) -> Result<(), ApiError>
     Ok(())
 }
 
-fn require_agent(
+/// The category of a refused request. The token is never recorded, only
+/// whether it was absent, malformed, or not one the server knows.
+fn auth_reason(headers: &HeaderMap) -> &'static str {
+    match headers.get(header::AUTHORIZATION) {
+        None => "missing",
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("Bearer "))
+        {
+            Some(token) if !token.is_empty() => "unknown",
+            _ => "malformed",
+        },
+    }
+}
+
+/// Records a refusal (401 or 403) before it is returned. A failed write is
+/// logged but does not change the answer: the request is refused either way.
+async fn audit_refusal(
+    state: &MemoryState,
+    route: &'static str,
+    reason: &'static str,
+    status: StatusCode,
+    agent: Option<&str>,
+    peer: Option<SocketAddr>,
+) {
+    let event = json!({
+        "event": "refused",
+        "route": route,
+        "reason": reason,
+        "agent": agent,
+        "peer": peer.map(|addr| addr.to_string()),
+        "http_status": status.as_u16(),
+        "status": "refused",
+    });
+    if let Err(error) = state.audit.append(event).await {
+        tracing::error!(%error, "memory audit write failed for refused request");
+    }
+}
+
+async fn require_agent(
     state: &MemoryState,
     headers: &HeaderMap,
+    route: &'static str,
+    peer: Option<SocketAddr>,
 ) -> Result<(Arc<MemoryConfig>, String, super::config::MemoryAgent), ApiError> {
     let config = state
         .config
         .get()
         .map_err(|error| internal("load memory config", &error))?;
-    let (name, agent) = authenticate(&config, headers).ok_or_else(ApiError::unauthorized)?;
-    let agent = agent.clone();
-    Ok((config, name, agent))
+    let found = authenticate(&config, headers).map(|(name, agent)| (name, agent.clone()));
+    match found {
+        Some((name, agent)) => Ok((config, name, agent)),
+        None => {
+            audit_refusal(
+                state,
+                route,
+                auth_reason(headers),
+                StatusCode::UNAUTHORIZED,
+                None,
+                peer,
+            )
+            .await;
+            Err(ApiError::unauthorized())
+        }
+    }
 }
 
 /// An audit write that fails must fail the request. The action it records
@@ -141,23 +210,55 @@ fn audit_failed(error: anyhow::Error) -> ApiError {
     ApiError::internal()
 }
 
-fn ensure_namespace(agent: &super::config::MemoryAgent, namespace: &str) -> Result<(), ApiError> {
+async fn ensure_namespace(
+    state: &MemoryState,
+    agent_name: &str,
+    agent: &super::config::MemoryAgent,
+    namespace: &str,
+    route: &'static str,
+    peer: Option<SocketAddr>,
+) -> Result<(), ApiError> {
     validate_namespace(namespace).map_err(|error| ApiError::bad_request(error.to_string()))?;
     if !allows_namespace(agent, namespace) {
+        audit_refusal(
+            state,
+            route,
+            "forbidden",
+            StatusCode::FORBIDDEN,
+            Some(agent_name),
+            peer,
+        )
+        .await;
         return Err(ApiError::forbidden("namespace not allowed"));
     }
     Ok(())
 }
 
+/// Clamps a list request's paging so `offset + limit` stays within
+/// [`MAX_SEARCH_SCAN`]. Returns `(limit, offset)`.
+fn search_window(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
+    let limit = limit.unwrap_or(50).clamp(1, 500);
+    let offset = offset.unwrap_or(0).min(MAX_SEARCH_SCAN - limit);
+    (limit, offset)
+}
+
+/// Cuts an agent-supplied string to the audit cap, on a character boundary.
+fn audit_field(input: &str) -> String {
+    input.chars().take(AUDIT_FIELD_CHARS).collect()
+}
+
 pub async fn list(
     State(state): State<MemoryState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_config, agent_name, agent) = require_agent(&state, &headers)?;
+    const ROUTE: &str = "/v1/memories";
+    let peer = peer.0;
+    let (_config, agent_name, agent) = require_agent(&state, &headers, ROUTE, peer).await?;
 
     if let Some(namespace) = &params.namespace {
-        ensure_namespace(&agent, namespace)?;
+        ensure_namespace(&state, &agent_name, &agent, namespace, ROUTE, peer).await?;
     } else if !agent.namespaces.is_empty() {
         return Err(ApiError::bad_request(
             "namespace is required for this agent",
@@ -170,12 +271,13 @@ pub async fn list(
         }
     }
 
+    let (limit, offset) = search_window(params.limit, params.offset);
     let filter = ListFilter {
         namespace: params.namespace.clone(),
         kind: params.kind.clone(),
         query: params.q.clone(),
-        limit: params.limit.unwrap_or(50),
-        offset: params.offset.unwrap_or(0),
+        limit,
+        offset,
     };
     let memories = state
         .store
@@ -189,7 +291,7 @@ pub async fn list(
             "agent": agent_name,
             "namespace": params.namespace,
             "kind": params.kind,
-            "query": params.q,
+            "query": params.q.as_deref().map(audit_field),
             "count": memories.len(),
             "status": "ok",
         }))
@@ -207,11 +309,21 @@ pub async fn list(
 pub async fn save(
     State(state): State<MemoryState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<SaveInput>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(input) = body.map_err(json_rejection)?;
-    let (config, agent_name, agent) = require_agent(&state, &headers)?;
-    ensure_namespace(&agent, &input.namespace)?;
+    let peer = peer.0;
+    let (config, agent_name, agent) = require_agent(&state, &headers, "/v1/memories", peer).await?;
+    ensure_namespace(
+        &state,
+        &agent_name,
+        &agent,
+        &input.namespace,
+        "/v1/memories",
+        peer,
+    )
+    .await?;
 
     check_value_size(&input.value, config.limits.max_value_bytes)?;
 
@@ -267,9 +379,11 @@ pub async fn save(
 pub async fn get_one(
     State(state): State<MemoryState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_config, agent_name, agent) = require_agent(&state, &headers)?;
+    let (_config, agent_name, agent) =
+        require_agent(&state, &headers, "/v1/memories/{id}", peer.0).await?;
     let record = state
         .store
         .get(&agent_name, &id)
@@ -300,9 +414,11 @@ pub async fn get_one(
 pub async fn forget(
     State(state): State<MemoryState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_config, agent_name, agent) = require_agent(&state, &headers)?;
+    let (_config, agent_name, agent) =
+        require_agent(&state, &headers, "/v1/memories/{id}", peer.0).await?;
 
     let record = state
         .store
@@ -396,13 +512,11 @@ pub async fn serve_listener(
     match tls {
         None => {
             tracing::info!(%addr, "coffer-memory listening (http)");
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await?;
+            serve_connections(listener, None, app, shutdown).await?;
         }
         Some(config) => {
             tracing::info!(%addr, "coffer-memory listening (https, tls 1.3 hybrid)");
-            serve_tls(listener, TlsAcceptor::from(config), app, shutdown).await?;
+            serve_connections(listener, Some(TlsAcceptor::from(config)), app, shutdown).await?;
         }
     }
     Ok(())
@@ -410,21 +524,29 @@ pub async fn serve_listener(
 
 /// Longest a client may take to complete the TLS handshake before it is dropped.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest a client may take to send request headers. Hyper also arms this
-/// before each request, so it closes idle keep-alive connections.
+/// Longest a client may take to send request headers, on both listeners. Hyper
+/// also arms this before each request, so it closes idle keep-alive connections.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most connections served at once on one listener. A socket accepted beyond
+/// this is closed immediately, so a flood of idle sockets cannot create
+/// unbounded tasks.
+pub const MAX_TLS_CONNECTIONS: usize = 256;
 /// Longest graceful shutdown waits for open connections to drain.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause after a failed accept so exhaustion (e.g. out of file descriptors) does not spin the CPU.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
-async fn serve_tls(
+/// Accepts connections until `shutdown`, serving each with the hyper HTTP/1
+/// builder so the header-read timeout applies on both plain and TLS listeners.
+/// With `acceptor`, each socket first completes a TLS handshake.
+async fn serve_connections(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    acceptor: Option<TlsAcceptor>,
     app: Router,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let graceful = GracefulShutdown::new();
+    let slots = Arc::new(Semaphore::new(MAX_TLS_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -438,33 +560,35 @@ async fn serve_tls(
                         continue;
                     }
                 };
-                // The handshake runs in the task so a slow client cannot stall accepts.
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    tracing::debug!(%peer, "connection cap reached; closing socket");
+                    drop(stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
-                let service = TowerToHyperService::new(app.clone());
+                let service = TowerToHyperService::new(
+                    app.clone().layer(Extension(ConnectInfo(peer))),
+                );
                 let watcher = graceful.watcher();
                 tokio::spawn(async move {
-                    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
-                    let stream = match handshake.await {
-                        Ok(Ok(stream)) => stream,
-                        Ok(Err(error)) => {
-                            tracing::debug!(%peer, %error, "tls handshake failed");
-                            return;
+                    // Held until the connection ends, so the cap counts handshakes too.
+                    let _permit = permit;
+                    match acceptor {
+                        // The handshake runs in the task so a slow client cannot stall accepts.
+                        Some(acceptor) => {
+                            let handshake =
+                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+                            match handshake.await {
+                                Ok(Ok(tls)) => {
+                                    serve_one(watcher, TokioIo::new(tls), service, peer).await;
+                                }
+                                Ok(Err(error)) => {
+                                    tracing::debug!(%peer, %error, "tls handshake failed");
+                                }
+                                Err(_) => tracing::debug!(%peer, "tls handshake timed out"),
+                            }
                         }
-                        Err(_) => {
-                            tracing::debug!(%peer, "tls handshake timed out");
-                            return;
-                        }
-                    };
-                    let mut builder = ConnBuilder::new(TokioExecutor::new());
-                    builder
-                        .http1()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT);
-                    let connection = builder
-                        .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                        .into_owned();
-                    if let Err(error) = watcher.watch(connection).await {
-                        tracing::debug!(%peer, %error, "connection closed with error");
+                        None => serve_one(watcher, TokioIo::new(stream), service, peer).await,
                     }
                 });
             }
@@ -481,6 +605,27 @@ async fn serve_tls(
         );
     }
     Ok(())
+}
+
+async fn serve_one<I>(
+    watcher: Watcher,
+    io: TokioIo<I>,
+    service: TowerToHyperService<Router>,
+    peer: SocketAddr,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = ConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    let connection = builder
+        .serve_connection_with_upgrades(io, service)
+        .into_owned();
+    if let Err(error) = watcher.watch(connection).await {
+        tracing::debug!(%peer, %error, "connection closed with error");
+    }
 }
 
 async fn shutdown_signal() {
@@ -557,6 +702,41 @@ mod tests {
         let error = check_value_size(&value, 64).unwrap_err();
         assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error.code, "payload_too_large");
+    }
+
+    #[test]
+    fn search_window_caps_offset_plus_limit() {
+        assert_eq!(search_window(None, None), (50, 0));
+        assert_eq!(search_window(Some(0), None), (1, 0));
+        assert_eq!(search_window(Some(9_999), None), (500, 0));
+        let (limit, offset) = search_window(Some(50), Some(usize::MAX));
+        assert_eq!(limit, 50);
+        assert_eq!(offset, MAX_SEARCH_SCAN - 50);
+        assert!(offset + limit <= MAX_SEARCH_SCAN);
+    }
+
+    #[test]
+    fn audit_query_is_cut_to_the_broker_cap() {
+        let long = "q".repeat(10_000);
+        let audited = audit_field(&long);
+        assert_eq!(audited.chars().count(), AUDIT_FIELD_CHARS);
+        assert_eq!(audit_field("short"), "short");
+        // Cuts on a character boundary rather than in the middle of a code point.
+        let accented = "é".repeat(200);
+        assert_eq!(audit_field(&accented).chars().count(), AUDIT_FIELD_CHARS);
+    }
+
+    #[test]
+    fn refusal_reason_names_the_category_only() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(auth_reason(&headers), "missing");
+        headers.insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert_eq!(auth_reason(&headers), "malformed");
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer s3cr3t-token".parse().unwrap(),
+        );
+        assert_eq!(auth_reason(&headers), "unknown");
     }
 
     #[test]

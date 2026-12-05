@@ -85,6 +85,8 @@ async fn main() -> Result<()> {
     let addr: SocketAddr = bind
         .parse()
         .with_context(|| format!("invalid listen address: {bind}"))?;
+    // Applies to --listen and COFFER_LISTEN too, not only the config file.
+    config::check_listen_allowed(&addr, config.allow_remote)?;
 
     let state = server::AppState::new(store)?;
 

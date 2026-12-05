@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:alpine AS builder
+# Base images are pinned by index digest (rust:alpine and alpine:3.21 as of
+# this change). Refresh with: docker buildx imagetools inspect <image>
+FROM rust:alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 RUN apk add --no-cache build-base perl cmake
 WORKDIR /src
 
@@ -21,7 +23,7 @@ COPY src ./src
 RUN find src -type f -exec touch {} + \
     && cargo build --release --locked
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates \
     && addgroup -S coffer \
     && adduser -S -G coffer coffer
