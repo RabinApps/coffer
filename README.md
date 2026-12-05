@@ -79,15 +79,19 @@ silicon and Intel) and Linux (x86_64), with a SHA-256 checksum for each archive.
 VERSION=0.1.0
 TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 BASE=https://github.com/RabinApps/coffer/releases/download/v${VERSION}
-curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz"
-curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz.sha256"
-shasum -a 256 -c "coffer-v${VERSION}-${TARGET}.tar.gz.sha256"
-tar -xzf "coffer-v${VERSION}-${TARGET}.tar.gz"
+curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz" && \
+curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz.sha256" && \
+{ sha256sum -c "coffer-v${VERSION}-${TARGET}.tar.gz.sha256" 2>/dev/null || shasum -a 256 -c "coffer-v${VERSION}-${TARGET}.tar.gz.sha256"; } && \
+tar -xzf "coffer-v${VERSION}-${TARGET}.tar.gz" && \
 ./coffer-v${VERSION}-${TARGET}/coffer --help
 ```
 
+Each command depends on the one before it, so a failed download or checksum stops
+the sequence before anything is extracted or run. `sha256sum` is used on Linux
+and `shasum` on macOS.
+
 To build from source instead, see [Quick start](#quick-start) below. Release
-history is in [CHANGELOG.md](CHANGELOG.md).
+history is in the [changelog](https://github.com/RabinApps/coffer/blob/main/CHANGELOG.md).
 
 ## Quick start
 

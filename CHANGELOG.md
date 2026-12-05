@@ -16,10 +16,11 @@ First public release.
   stores references to credentials rather than the credentials themselves.
   Values are encrypted at rest with AES-256-GCM. Secret-shaped values are
   rejected without being echoed.
-- Hash-chained, value-free audit logs for both services.
+- Value-free audit logs for both services. Coffer Memory's audit log is also
+  hash-chained.
 - MCP stdio transport for the memory service (initialize, tools/list, save,
   search, reject).
-- Health endpoints that report the crypto suite and post-quantum posture.
+- Coffer Memory's `/v1/health` reports its crypto suite and post-quantum posture.
 - Dockerfile for both binaries, and `scripts/container-smoke.sh` to smoke-test
   the container build.
 - End-to-end test suites: `tests/e2e.rs`, `tests/memory_e2e.rs`, and
