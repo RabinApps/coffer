@@ -91,7 +91,7 @@ is not named `homebrew-*`.
 Or download the archive yourself:
 
 ```bash
-VERSION=0.2.0
+VERSION=0.3.0
 TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 BASE=https://github.com/RabinApps/coffer/releases/download/v${VERSION}
 curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz" && \
