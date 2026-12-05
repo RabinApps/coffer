@@ -29,6 +29,9 @@ impl OpenBaoClient {
         let client = reqwest::Client::builder()
             // Never route the local OpenBao API through a proxy.
             .no_proxy()
+            // The client sends the OpenBao token on every request. Following a
+            // redirect could hand that token to another origin.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .context("build OpenBao HTTP client")?;

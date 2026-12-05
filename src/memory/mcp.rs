@@ -127,6 +127,17 @@ impl McpServer {
                     &input.tags,
                     self.limits.max_value_bytes,
                 )?;
+                self.audit
+                    .append(json!({
+                        "event": "memory_save",
+                        "agent": self.agent_name,
+                        "namespace": input.namespace,
+                        "kind": input.kind,
+                        "key": input.key,
+                        "transport": "mcp",
+                        "status": "attempt",
+                    }))
+                    .await?;
                 let record = self.store.save(&self.agent_name, &input)?;
                 self.audit
                     .append(json!({
@@ -140,7 +151,7 @@ impl McpServer {
                         "transport": "mcp",
                         "status": "ok",
                     }))
-                    .await;
+                    .await?;
                 Ok(json!({ "memory": record }))
             }
             "memory_search" | "memory_list" => {
@@ -169,7 +180,7 @@ impl McpServer {
                         "transport": "mcp",
                         "status": "ok",
                     }))
-                    .await;
+                    .await?;
                 Ok(json!({ "count": memories.len(), "memories": memories }))
             }
             "memory_get" => {
@@ -189,7 +200,7 @@ impl McpServer {
                         "transport": "mcp",
                         "status": "ok",
                     }))
-                    .await;
+                    .await?;
                 Ok(json!({ "memory": record }))
             }
             "memory_forget" => {
@@ -199,6 +210,15 @@ impl McpServer {
                         bail!("memory not found");
                     }
                 }
+                self.audit
+                    .append(json!({
+                        "event": "memory_forget",
+                        "agent": self.agent_name,
+                        "id": id,
+                        "transport": "mcp",
+                        "status": "attempt",
+                    }))
+                    .await?;
                 if !self.store.forget(&self.agent_name, &id)? {
                     bail!("memory not found");
                 }
@@ -210,7 +230,7 @@ impl McpServer {
                         "transport": "mcp",
                         "status": "ok",
                     }))
-                    .await;
+                    .await?;
                 Ok(json!({ "id": id, "forgotten": true }))
             }
             _ => bail!("unknown tool: {name}"),

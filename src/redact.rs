@@ -1,8 +1,40 @@
+use crate::config::MIN_SECRET_LEN;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use base64::Engine;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Every textual form a secret could take in an echoed response.
+fn add_variants(variants: &mut BTreeSet<String>, text: &str) {
+    variants.insert(text.to_string());
+    variants.insert(utf8_percent_encode(text, NON_ALPHANUMERIC).to_string());
+    variants.insert(hex::encode(text.as_bytes()));
+    variants.insert(hex::encode_upper(text.as_bytes()));
+    variants.insert(STANDARD.encode(text));
+    variants.insert(URL_SAFE.encode(text));
+    if let Ok(json) = serde_json::to_string(text) {
+        if json.len() >= 2 {
+            variants.insert(json[1..json.len() - 1].to_string());
+        }
+    }
+}
+
+/// Refuses KV data whose string values are too short to redact reliably.
+/// Short values match inside unrelated output, so they are rejected rather
+/// than used.
+pub fn check_fields(fields: &BTreeMap<String, Value>) -> Result<(), String> {
+    for (name, value) in fields {
+        if let Value::String(text) = value {
+            if !text.is_empty() && text.chars().count() < MIN_SECRET_LEN {
+                return Err(format!(
+                    "field {name} is shorter than {MIN_SECRET_LEN} characters"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Replaces every textual form of a secret we can reasonably anticipate.
 ///
@@ -18,29 +50,36 @@ impl Redactor {
         let mut variants = BTreeSet::new();
 
         for value in fields.values() {
-            let Some(text) = value.as_str() else {
-                continue;
+            // Numbers, booleans and nested values are redacted by their JSON
+            // text, which is what an action would echo back.
+            let text = match value {
+                Value::Null => continue,
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
             };
             if text.is_empty() {
                 continue;
             }
+            add_variants(&mut variants, &text);
+        }
 
-            variants.insert(text.to_string());
-            variants.insert(utf8_percent_encode(text, NON_ALPHANUMERIC).to_string());
-            variants.insert(hex::encode(text.as_bytes()));
-            variants.insert(STANDARD.encode(text));
-            variants.insert(URL_SAFE.encode(text));
-
-            if let Ok(json) = serde_json::to_string(text) {
-                if json.len() >= 2 {
-                    variants.insert(json[1..json.len() - 1].to_string());
-                }
+        // Basic auth and similar schemes encode "user:secret" as one value, so
+        // that composite form is redacted too.
+        if let (Some(user), Some(secret)) = (
+            fields.get("username").and_then(Value::as_str),
+            fields.get("value").and_then(Value::as_str),
+        ) {
+            if !user.is_empty() && !secret.is_empty() {
+                let pair = format!("{user}:{secret}");
+                variants.insert(pair.clone());
+                variants.insert(STANDARD.encode(&pair));
+                variants.insert(URL_SAFE.encode(&pair));
             }
         }
 
         let mut variants: Vec<String> = variants
             .into_iter()
-            .filter(|value| value.chars().count() >= 3)
+            .filter(|value| value.chars().count() >= MIN_SECRET_LEN)
             .collect();
         variants.sort_by_key(|value| std::cmp::Reverse(value.len()));
 

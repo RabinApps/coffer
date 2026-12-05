@@ -96,8 +96,8 @@ pub struct MemoryConfig {
     pub db_path: PathBuf,
     /// 32-byte key file. Generate it with `coffer-memory keygen`.
     pub key_file: PathBuf,
-    #[serde(default)]
-    pub audit_log: Option<PathBuf>,
+    /// Hash-chained audit log. Required: the service refuses to run without it.
+    pub audit_log: PathBuf,
     #[serde(default)]
     pub crypto: CryptoConfig,
     #[serde(default)]
@@ -222,7 +222,7 @@ mod tests {
             port: 8301,
             db_path: "/tmp/memory.db".into(),
             key_file: "/tmp/memory.key".into(),
-            audit_log: None,
+            audit_log: "/tmp/memory-audit.log".into(),
             crypto: CryptoConfig::default(),
             limits: Limits::default(),
             agents: BTreeMap::from([(

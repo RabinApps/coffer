@@ -58,6 +58,19 @@ enum Command {
     HashToken,
     /// Validate the configuration, key, and database, then exit.
     Check,
+    /// Inspect or seal the audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// Verify the hash chain and the anchor. Exits non-zero on any mismatch.
+    Verify,
+    /// Write the anchor from a log that verifies. Use once after upgrading.
+    Seal,
 }
 
 #[tokio::main]
@@ -107,6 +120,26 @@ async fn main() -> Result<()> {
                     "audit_log": build.config.audit_log,
                     "agents": build.config.agents.keys().collect::<Vec<_>>(),
                     "listen": format!("{}:{}", build.config.listen, build.config.port),
+                }))?
+            );
+            Ok(())
+        }
+        Command::Audit { action } => {
+            // Config only: `build` would refuse a log whose anchor is out of step,
+            // and sealing is the way to bring such a log back.
+            let config = memory::load_config(&config_path)?;
+            let path = &config.audit_log;
+            let verified = match action {
+                AuditAction::Verify => memory::audit::verify(path)?,
+                AuditAction::Seal => memory::audit::seal(path)?,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "audit_log": path,
+                    "entries": verified.entries,
+                    "head": verified.head,
                 }))?
             );
             Ok(())

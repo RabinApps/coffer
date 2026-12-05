@@ -26,6 +26,17 @@ fn default_timeout() -> f64 {
     30.0
 }
 
+/// Longest timeout an action may request. Bounds how long one request can
+/// hold a worker and keeps `Duration` conversion well inside its range.
+pub const MAX_TIMEOUT_SECS: f64 = 300.0;
+
+/// Shortest secret value that will be used. Shorter values are too easy to
+/// match inside unrelated output, so they are refused rather than redacted.
+pub const MIN_SECRET_LEN: usize = 4;
+
+/// Prefix every KV path must start with.
+pub const SECRET_PATH_PREFIX: &str = "secret/data/agents/";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -36,10 +47,51 @@ pub struct Config {
     #[serde(default = "default_openbao_addr")]
     pub openbao_addr: String,
     pub token_file: PathBuf,
+    /// Required. Every decision is written here, and a write failure fails
+    /// the request, so an unaudited action can never run.
+    pub audit_log: PathBuf,
+    /// Must be true to bind a non-loopback address.
     #[serde(default)]
-    pub audit_log: Option<PathBuf>,
+    pub allow_remote: bool,
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
+}
+
+/// True for addresses that only accept local connections.
+pub fn is_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Validates a KV v2 path. It must start with the agents prefix, and every
+/// segment after it must be plain: letters, digits, `_` or `-`. That rules
+/// out `.`, `..`, empty segments, percent-encoding, and query or fragment
+/// characters, so a path cannot be steered to another part of OpenBao.
+pub fn validate_secret_path(path: &str) -> Result<()> {
+    let rest = path
+        .strip_prefix(SECRET_PATH_PREFIX)
+        .context("path must start with secret/data/agents/")?;
+    if rest.is_empty() {
+        bail!("path must name a secret below secret/data/agents/");
+    }
+    for segment in rest.split('/') {
+        if segment.is_empty() {
+            bail!("path contains an empty segment");
+        }
+        if !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            bail!("path segment {segment:?} contains characters that are not allowed");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -70,7 +122,7 @@ pub struct SecretSpec {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ActionSpec {
     Http {
         #[serde(default = "default_method")]
@@ -94,6 +146,17 @@ pub enum ActionSpec {
     },
 }
 
+/// Checks a configured timeout: finite, positive, and at most the maximum.
+pub fn validate_timeout(timeout: f64) -> Result<()> {
+    if !timeout.is_finite() || timeout <= 0.0 {
+        bail!("timeout must be a positive number");
+    }
+    if timeout > MAX_TIMEOUT_SECS {
+        bail!("timeout must be at most {MAX_TIMEOUT_SECS} seconds");
+    }
+    Ok(())
+}
+
 impl ActionSpec {
     fn validate(&self) -> Result<()> {
         match self {
@@ -104,9 +167,7 @@ impl ActionSpec {
                 timeout,
                 ..
             } => {
-                if !timeout.is_finite() || *timeout <= 0.0 {
-                    bail!("timeout must be a positive number");
-                }
+                validate_timeout(*timeout)?;
                 reqwest::Method::from_bytes(method.as_bytes())
                     .with_context(|| format!("invalid HTTP method: {method}"))?;
 
@@ -133,12 +194,16 @@ impl ActionSpec {
             ActionSpec::Exec {
                 command, timeout, ..
             } => {
-                if command.is_empty() {
-                    bail!("command cannot be empty");
+                let program = command.first().context("command cannot be empty")?;
+                // Parameters may fill arguments, never the program itself.
+                // Otherwise an agent could choose which binary runs.
+                if program.contains("{{") {
+                    bail!("command[0] may not contain placeholders");
                 }
-                if *timeout <= 0.0 || !timeout.is_finite() {
-                    bail!("timeout must be a positive number");
+                if program.is_empty() {
+                    bail!("command[0] cannot be empty");
                 }
+                validate_timeout(*timeout)?;
             }
         }
         Ok(())
@@ -153,23 +218,41 @@ impl Config {
         if self.openbao_addr.is_empty() {
             bail!("openbao_addr cannot be empty");
         }
+        // The OpenBao token travels in every request, so plain HTTP is only
+        // allowed to a loopback address.
+        let openbao = Url::parse(&self.openbao_addr).context("openbao_addr is not a valid URL")?;
+        let host = openbao.host_str().unwrap_or_default();
+        if openbao.scheme() != "https" && !(openbao.scheme() == "http" && is_loopback(host)) {
+            bail!("openbao_addr must use https (plain http is allowed only for loopback)");
+        }
+        if !is_loopback(&self.listen) && !self.allow_remote {
+            bail!(
+                "listen {} is not a loopback address; set allow_remote to true to bind it",
+                self.listen
+            );
+        }
         for (agent_name, agent) in &self.agents {
             if agent_name.is_empty() {
                 bail!("agent names cannot be empty");
             }
             let hash = &agent.token_sha256;
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("agent {agent_name}: token_sha256 must be 64 hexadecimal characters");
+            // Lowercase only: the auth check compares against lowercase hex,
+            // so an uppercase digest would lock the agent out silently.
+            if hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                bail!(
+                    "agent {agent_name}: token_sha256 must be 64 lowercase hexadecimal characters"
+                );
             }
             for (secret_name, secret) in &agent.secrets {
                 if secret_name.is_empty() {
                     bail!("agent {agent_name}: secret names cannot be empty");
                 }
-                if !secret.path.starts_with("secret/data/agents/") {
-                    bail!(
-                        "agent {agent_name} secret {secret_name}: path must start with secret/data/agents/"
-                    );
-                }
+                validate_secret_path(&secret.path)
+                    .with_context(|| format!("agent {agent_name} secret {secret_name}"))?;
                 for (action_name, action) in &secret.actions {
                     action.validate().with_context(|| {
                         format!("agent {agent_name} secret {secret_name} action {action_name}")
@@ -258,9 +341,142 @@ mod tests {
             port: 8300,
             openbao_addr: "http://127.0.0.1:8200".to_string(),
             token_file: PathBuf::from("/tmp/token"),
-            audit_log: None,
+            audit_log: PathBuf::from("/tmp/coffer-test-audit.log"),
+            allow_remote: false,
             agents,
         }
+    }
+
+    fn with_action(action: ActionSpec) -> Config {
+        let mut config = valid_config();
+        config
+            .agents
+            .get_mut("agent")
+            .unwrap()
+            .secrets
+            .get_mut("demo")
+            .unwrap()
+            .actions
+            .insert("probe".to_string(), action);
+        config
+    }
+
+    fn exec(command: &[&str], timeout: f64) -> ActionSpec {
+        ActionSpec::Exec {
+            command: command.iter().map(|s| s.to_string()).collect(),
+            stdin: None,
+            allow_params: true,
+            timeout,
+        }
+    }
+
+    #[test]
+    fn rejects_placeholder_in_exec_program() {
+        let config = with_action(exec(&["{{param.bin}}"], 30.0));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_placeholder_in_exec_argument() {
+        let config = with_action(exec(&["/bin/echo", "{{param.msg}}"], 30.0));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_exec_program() {
+        assert!(with_action(exec(&[""], 30.0)).validate().is_err());
+        assert!(with_action(exec(&[], 30.0)).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_timeouts_out_of_range() {
+        for bad in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            1e30,
+            MAX_TIMEOUT_SECS + 1.0,
+        ] {
+            assert!(
+                with_action(exec(&["/bin/echo"], bad)).validate().is_err(),
+                "timeout {bad} should be refused"
+            );
+        }
+        with_action(exec(&["/bin/echo"], MAX_TIMEOUT_SECS))
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_special_characters() {
+        for bad in [
+            "secret/data/agents/agent/../../../sys/policy",
+            "secret/data/agents/agent/./demo",
+            "secret/data/agents/agent//demo",
+            "secret/data/agents/agent/demo?x=1",
+            "secret/data/agents/agent/demo#frag",
+            "secret/data/agents/agent/%2e%2e",
+            "secret/data/agents/agent/de mo",
+            "secret/data/agents/",
+            "secret/data/agents",
+        ] {
+            assert!(
+                validate_secret_path(bad).is_err(),
+                "{bad} should be refused"
+            );
+        }
+        validate_secret_path("secret/data/agents/agent/demo-1_x").unwrap();
+    }
+
+    #[test]
+    fn rejects_uppercase_token_hash() {
+        let mut config = valid_config();
+        config.agents.get_mut("agent").unwrap().token_sha256 = "A".repeat(64);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_remote_listen_without_allow_remote() {
+        let mut config = valid_config();
+        config.listen = "0.0.0.0".to_string();
+        assert!(config.validate().is_err());
+        config.allow_remote = true;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn loopback_detection() {
+        assert!(is_loopback("127.0.0.1"));
+        assert!(is_loopback("::1"));
+        assert!(is_loopback("[::1]"));
+        assert!(is_loopback("localhost"));
+        assert!(!is_loopback("0.0.0.0"));
+        assert!(!is_loopback("192.168.1.10"));
+        assert!(!is_loopback("example.com"));
+    }
+
+    #[test]
+    fn rejects_unknown_action_fields() {
+        let json = r#"{"type":"http","url":"http://127.0.0.1/x","headres":{}}"#;
+        assert!(serde_json::from_str::<ActionSpec>(json).is_err());
+    }
+
+    #[test]
+    fn openbao_addr_requires_https_unless_loopback() {
+        let mut config = valid_config();
+        config.openbao_addr = "http://bao.internal:8200".to_string();
+        assert!(config.validate().is_err());
+        config.openbao_addr = "https://bao.internal:8200".to_string();
+        config.validate().unwrap();
+        config.openbao_addr = "http://127.0.0.1:8200".to_string();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn requires_audit_log() {
+        let json = r#"{"token_file":"/tmp/t","agents":{}}"#;
+        assert!(serde_json::from_str::<Config>(json).is_err());
     }
 
     #[test]

@@ -62,6 +62,13 @@ fn require_agent(
     Ok((config, name, agent))
 }
 
+/// An audit write that fails must fail the request. The action it records
+/// is then refused, so nothing happens that is not in the log.
+fn audit_failed(error: anyhow::Error) -> ApiError {
+    tracing::error!(%error, "memory audit write failed; refusing the action");
+    ApiError::internal()
+}
+
 fn ensure_namespace(agent: &super::config::MemoryAgent, namespace: &str) -> Result<(), ApiError> {
     validate_namespace(namespace).map_err(|error| ApiError::bad_request(error.to_string()))?;
     if !allows_namespace(agent, namespace) {
@@ -114,7 +121,8 @@ pub async fn list(
             "count": memories.len(),
             "status": "ok",
         }))
-        .await;
+        .await
+        .map_err(audit_failed)?;
 
     Ok(Json(json!({
         "ok": true,
@@ -141,6 +149,19 @@ pub async fn save(
     )
     .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
+    state
+        .audit
+        .append(json!({
+            "event": "memory_save",
+            "agent": agent_name,
+            "namespace": input.namespace,
+            "kind": input.kind,
+            "key": input.key,
+            "status": "attempt",
+        }))
+        .await
+        .map_err(audit_failed)?;
+
     let record = state
         .store
         .save(&agent_name, &input)
@@ -158,7 +179,8 @@ pub async fn save(
             "tags": record.tags,
             "status": "ok",
         }))
-        .await;
+        .await
+        .map_err(audit_failed)?;
 
     Ok(Json(json!({
         "ok": true,
@@ -190,7 +212,8 @@ pub async fn get_one(
             "key": record.key,
             "status": "ok",
         }))
-        .await;
+        .await
+        .map_err(audit_failed)?;
 
     Ok(Json(json!({
         "ok": true,
@@ -215,6 +238,17 @@ pub async fn forget(
             return Err(ApiError::not_found());
         }
     }
+    state
+        .audit
+        .append(json!({
+            "event": "memory_forget",
+            "agent": agent_name,
+            "id": id,
+            "status": "attempt",
+        }))
+        .await
+        .map_err(audit_failed)?;
+
     let forgotten = state
         .store
         .forget(&agent_name, &id)
@@ -232,7 +266,8 @@ pub async fn forget(
             "key": record.map(|record| record.key),
             "status": "ok",
         }))
-        .await;
+        .await
+        .map_err(audit_failed)?;
 
     Ok(Json(json!({
         "ok": true,

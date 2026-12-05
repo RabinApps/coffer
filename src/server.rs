@@ -111,6 +111,20 @@ pub struct UseRequest {
     pub params: BTreeMap<String, Value>,
 }
 
+/// Agent-supplied names are echoed into the audit log, so cap their length.
+/// One request then cannot grow the log without bound.
+fn audit_field(input: &str) -> String {
+    input.chars().take(128).collect()
+}
+
+/// Writes one audit event. A write failure fails the request.
+async fn audit_or_fail(config: &crate::config::Config, event: Value) -> Result<(), ApiError> {
+    audit::append(config, event).await.map_err(|error| {
+        tracing::error!(%error, "audit write failed; request refused");
+        ApiError::internal()
+    })
+}
+
 pub async fn use_secret(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -118,22 +132,24 @@ pub async fn use_secret(
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
     let (agent_name, agent) = authenticate(&config, &headers).ok_or_else(ApiError::unauthorized)?;
+    let secret_field = audit_field(&request.secret);
+    let action_field = audit_field(&request.action);
 
     let spec = match agent.secrets.get(&request.secret) {
         Some(spec) => spec,
         None => {
-            audit::append(
+            audit_or_fail(
                 &config,
                 json!({
                     "event": "denied",
                     "agent": agent_name,
-                    "secret": &request.secret,
-                    "action": &request.action,
+                    "secret": secret_field,
+                    "action": action_field,
                     "reason": "not_allowed",
                     "status": "denied",
                 }),
             )
-            .await;
+            .await?;
             return Err(ApiError::forbidden("secret not allowed"));
         }
     };
@@ -141,53 +157,108 @@ pub async fn use_secret(
     let action = match spec.actions.get(&request.action) {
         Some(action) => action,
         None => {
-            audit::append(
+            audit_or_fail(
                 &config,
                 json!({
                     "event": "denied",
                     "agent": agent_name,
-                    "secret": &request.secret,
-                    "action": &request.action,
+                    "secret": secret_field,
+                    "action": action_field,
                     "reason": "unknown_action",
                     "status": "denied",
                 }),
             )
-            .await;
+            .await?;
             return Err(ApiError::forbidden("action not allowed"));
         }
     };
 
+    // Record the attempt before anything runs. If it cannot be written, the
+    // action does not run.
     let started = Instant::now();
-    let fields = state
-        .openbao
-        .read_secret(&spec.path)
-        .await
-        .map_err(|_| ApiError::upstream())?;
+    let param_keys: Vec<String> = request.params.keys().cloned().collect();
+    audit_or_fail(
+        &config,
+        json!({
+            "event": "attempt",
+            "agent": agent_name,
+            "secret": secret_field,
+            "action": action_field,
+            "param_keys": param_keys,
+            "status": "started",
+        }),
+    )
+    .await?;
+
+    let fields = match state.openbao.read_secret(&spec.path).await {
+        Ok(fields) => fields,
+        Err(error) => {
+            tracing::warn!(%error, "openbao read failed");
+            audit_or_fail(
+                &config,
+                json!({
+                    "event": "error",
+                    "agent": agent_name,
+                    "secret": secret_field,
+                    "action": action_field,
+                    "reason": "openbao_read",
+                    "status": "error",
+                }),
+            )
+            .await?;
+            return Err(ApiError::upstream());
+        }
+    };
+    if let Err(reason) = crate::redact::check_fields(&fields) {
+        tracing::warn!(%reason, "secret refused");
+        audit_or_fail(
+            &config,
+            json!({
+                "event": "error",
+                "agent": agent_name,
+                "secret": secret_field,
+                "action": action_field,
+                "reason": "secret_too_short",
+                "status": "error",
+            }),
+        )
+        .await?;
+        return Err(ApiError::upstream());
+    }
     let redactor = Redactor::from_fields(&fields);
 
     let outcome = match action {
         ActionSpec::Http { .. } => {
-            run_http(&state.action_client, action, &fields, &request.params).await
+            run_http(
+                &state.action_client,
+                action,
+                &fields,
+                &request.params,
+                &redactor,
+            )
+            .await
         }
-        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params).await,
+        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
     };
 
     match outcome {
         Ok(mut result) => {
             redactor.redact_value(&mut result);
-            audit::append(
+            // The action has already run, so if this record cannot be written,
+            // the result is withheld rather than returned unaudited.
+            audit_or_fail(
                 &config,
                 json!({
                     "event": "use",
                     "agent": agent_name,
-                    "secret": &request.secret,
-                    "action": &request.action,
-                    "param_keys": request.params.keys().cloned().collect::<Vec<_>>(),
+                    "secret": secret_field,
+                    "action": action_field,
+                    "param_keys": param_keys,
                     "duration_ms": started.elapsed().as_millis() as u64,
                     "status": "ok",
                 }),
             )
-            .await;
+            .await?;
 
             Ok(Json(json!({
                 "ok": true,
@@ -197,18 +268,18 @@ pub async fn use_secret(
             })))
         }
         Err(failure) => {
-            audit::append(
+            audit_or_fail(
                 &config,
                 json!({
                     "event": if failure.forbidden { "denied" } else { "error" },
                     "agent": agent_name,
-                    "secret": &request.secret,
-                    "action": &request.action,
+                    "secret": secret_field,
+                    "action": action_field,
                     "reason": failure.kind,
                     "status": if failure.forbidden { "denied" } else { "error" },
                 }),
             )
-            .await;
+            .await?;
 
             if failure.forbidden {
                 Err(ApiError::forbidden(failure.kind))
