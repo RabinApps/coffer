@@ -3,7 +3,7 @@ import '../styles/home.css';
 import { REFERRER } from '../security.mjs';
 
 const repo = 'https://github.com/RabinApps/coffer';
-const version = '0.1.0';
+const version = '0.3.0';
 const target = 'aarch64-apple-darwin';
 const installCmd = [
   `VERSION=${version}`,
@@ -14,6 +14,10 @@ const installCmd = [
   `{ sha256sum -c "coffer-v\${VERSION}-\${TARGET}.tar.gz.sha256" 2>/dev/null || shasum -a 256 -c "coffer-v\${VERSION}-\${TARGET}.tar.gz.sha256"; } && \\`,
   `tar -xzf "coffer-v\${VERSION}-\${TARGET}.tar.gz" && \\`,
   `./coffer-v\${VERSION}-\${TARGET}/coffer --help`,
+].join('\n');
+const brewCmd = [
+  'brew tap RabinApps/coffer https://github.com/RabinApps/coffer',
+  'brew install RabinApps/coffer/coffer',
 ].join('\n');
 const features = [
   {
@@ -79,8 +83,12 @@ const features = [
         <h2 id="install-title">Install a release</h2>
         <p>
           Prebuilt binaries for macOS (Apple silicon and Intel) and Linux (x86_64), with SHA-256
-          checksums. Each command depends on the one before it, so a failed check stops the sequence
-          before anything runs.
+          checksums. On macOS, or Linux on x86_64, install with Homebrew:
+        </p>
+        <pre><code>{brewCmd}</code></pre>
+        <p>
+          Or download the archive directly. Each command depends on the one before it, so a failed
+          check stops the sequence before anything runs.
         </p>
         <pre><code>{installCmd}</code></pre>
       </section>
