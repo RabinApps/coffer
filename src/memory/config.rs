@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const SUPPORTED_SUITE: &str = "aes-256-gcm";
+/// Largest allowed `limits.max_value_bytes` (1 MiB).
+pub const MAX_VALUE_BYTES_CAP: usize = 1_048_576;
+/// Largest allowed `limits.max_memories_per_agent`.
+pub const MAX_MEMORIES_PER_AGENT_CAP: i64 = 100_000;
 
 fn default_listen() -> String {
     "127.0.0.1".to_string()
@@ -96,8 +100,8 @@ pub struct MemoryConfig {
     pub db_path: PathBuf,
     /// 32-byte key file. Generate it with `coffer-memory keygen`.
     pub key_file: PathBuf,
-    #[serde(default)]
-    pub audit_log: Option<PathBuf>,
+    /// Hash-chained audit log. Required: the service refuses to run without it.
+    pub audit_log: PathBuf,
     #[serde(default)]
     pub crypto: CryptoConfig,
     #[serde(default)]
@@ -124,8 +128,20 @@ impl MemoryConfig {
         if self.limits.max_value_bytes == 0 {
             bail!("limits.max_value_bytes must be positive");
         }
+        if self.limits.max_value_bytes > MAX_VALUE_BYTES_CAP {
+            bail!(
+                "limits.max_value_bytes is {} but may be at most {MAX_VALUE_BYTES_CAP} (1 MiB)",
+                self.limits.max_value_bytes
+            );
+        }
         if self.limits.max_memories_per_agent <= 0 {
             bail!("limits.max_memories_per_agent must be positive");
+        }
+        if self.limits.max_memories_per_agent > MAX_MEMORIES_PER_AGENT_CAP {
+            bail!(
+                "limits.max_memories_per_agent is {} but may be at most {MAX_MEMORIES_PER_AGENT_CAP}",
+                self.limits.max_memories_per_agent
+            );
         }
         if self.limits.scan_limit <= 0 {
             bail!("limits.scan_limit must be positive");
@@ -222,7 +238,7 @@ mod tests {
             port: 8301,
             db_path: "/tmp/memory.db".into(),
             key_file: "/tmp/memory.key".into(),
-            audit_log: None,
+            audit_log: "/tmp/memory-audit.log".into(),
             crypto: CryptoConfig::default(),
             limits: Limits::default(),
             agents: BTreeMap::from([(
@@ -254,6 +270,26 @@ mod tests {
         config.listen = "0.0.0.0".to_string();
         assert!(config.validate().is_err());
         config.allow_remote = true;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_max_value_bytes_above_one_mib() {
+        let mut config = config();
+        config.limits.max_value_bytes = MAX_VALUE_BYTES_CAP + 1;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("max_value_bytes"), "{error}");
+        config.limits.max_value_bytes = MAX_VALUE_BYTES_CAP;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_max_memories_above_cap() {
+        let mut config = config();
+        config.limits.max_memories_per_agent = MAX_MEMORIES_PER_AGENT_CAP + 1;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("max_memories_per_agent"), "{error}");
+        config.limits.max_memories_per_agent = MAX_MEMORIES_PER_AGENT_CAP;
         config.validate().unwrap();
     }
 

@@ -1,0 +1,21 @@
+{
+  "legacy_count": 2,
+  "memories": [
+    {
+      "id": "0b388196-2a00-488c-8d78-5c0f029218ae",
+      "agent": "alex",
+      "namespace": "default",
+      "kind": "preference",
+      "key": "commit-style",
+      "value": { "text": "use conventional commits" }
+    },
+    {
+      "id": "6388b712-9217-4b12-90e9-f00bf688590f",
+      "agent": "alex",
+      "namespace": "default",
+      "kind": "fact",
+      "key": "deploy-host",
+      "value": { "text": "staging box is the bastion in eu-west" }
+    }
+  ]
+}

@@ -25,6 +25,13 @@ pub struct Build {
     pub audit: audit::AuditLog,
 }
 
+/// Load and validate the configuration only.
+pub fn load_config(config_path: &Path) -> Result<Arc<config::MemoryConfig>> {
+    config::MemoryConfigStore::new(config_path.to_path_buf())
+        .get()
+        .context("load memory configuration")
+}
+
 /// Load the configuration, key, database, and audit log.
 pub fn build(config_path: &Path) -> Result<Build> {
     let config_store = Arc::new(config::MemoryConfigStore::new(config_path.to_path_buf()));
@@ -35,7 +42,8 @@ pub fn build(config_path: &Path) -> Result<Build> {
         store::MemoryStore::open(&config.db_path, cipher, config.limits.clone())
             .with_context(|| format!("open memory database: {}", config.db_path.display()))?,
     );
-    let audit = audit::AuditLog::new(config.audit_log.clone());
+    let audit = audit::AuditLog::open(&config.audit_log)
+        .with_context(|| format!("open audit log: {}", config.audit_log.display()))?;
 
     Ok(Build {
         config_store,

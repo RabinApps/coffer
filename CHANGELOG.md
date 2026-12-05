@@ -3,6 +3,79 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - 2026-12-05
+
+Security hardening release. Several changes below are breaking: read the
+BREAKING section and the migration steps before upgrading.
+
+### BREAKING
+
+- `audit_log` is required in both the broker (`coffer`) and memory
+  (`coffer-memory`) configurations. Configurations without it are rejected at
+  startup.
+- An exec action's `command[0]` (the program path) cannot contain placeholders.
+  Parameters and secret fields may still appear in later arguments.
+- Unknown fields in actions are rejected at load time instead of being ignored.
+- A non-loopback `listen` address requires `"allow_remote": true`.
+- OpenBao must be reached over `https` unless `openbao_addr` is a loopback
+  address.
+- Audit writes fail closed. If an audit event cannot be written, the request is
+  refused with a 500 and no action runs. Broker audit records each use before
+  the action starts and again on completion.
+- Coffer Memory's AAD now binds `id`, `agent`, `namespace`, `key`, `kind`,
+  `tags`, `created_at` and `expires_at`. Existing rows must be migrated with
+  `coffer-memory migrate` after upgrading.
+- Memory key files must be mode `600`. Looser permissions are refused.
+- `--token` on the command line is deprecated because argv is visible to other
+  local users. Use `--token-file` or the `COFFER_MEMORY_TOKEN` environment
+  variable.
+- `keygen --force` writes a backup of the existing key file before replacing
+  it.
+- Coffer Memory's audit log has an anchor. If `audit verify` reports that the
+  anchor is missing on an existing log, run `coffer-memory audit seal` once.
+
+### Security
+
+- Broker fails closed when the audit log cannot be written, when OpenBao is
+  unreachable, returns an error, returns malformed JSON, or redirects.
+- The OpenBao client never follows redirects, so `X-Vault-Token` is never sent
+  to a second host.
+- Exec and HTTP output is redacted before it is truncated, so a secret that
+  straddles the output cap cannot leak as a prefix.
+- Exec output and HTTP bodies are capped at 64 KiB and report
+  `truncated: true` when cut.
+- Exec actions run under one deadline that covers the stdin write as well as
+  the wait. A child that never reads its stdin, or that keeps producing output,
+  is killed when the deadline passes.
+- An action whose template references a missing KV field fails with
+  `missing_field` instead of rendering an empty credential.
+- Denials and upstream failures are audited. Audit events carry names and
+  parameter keys only, never secret or parameter values.
+- Coffer Memory's AAD binds row metadata, so a row whose metadata has been
+  edited no longer decrypts.
+- Coffer Memory holds an exclusive lock on its audit log so two writers cannot fork the chain, and caps MCP input
+  lines.
+
+### Migration
+
+1. Stop `coffer` and `coffer-memory`.
+2. Back up the broker audit log (if present), and for memory the database, its
+   `-wal` file and the key file.
+3. Add `audit_log` to the broker config and to the memory config (see
+   `config.example.json` and `config.memory.example.json`).
+4. Remove placeholders from every exec `command[0]`, and remove unknown fields
+   from actions.
+5. If the service listens on a non-loopback address, add `"allow_remote": true`.
+   If `openbao_addr` is not loopback, switch it to `https`.
+6. Set memory key permissions: `chmod 600 ~/.coffer/memory.key`.
+7. Run `coffer-memory migrate` to re-encrypt existing rows under the new AAD.
+8. Replace `--token <value>` in any script or MCP launcher with
+   `--token-file <path>` or `COFFER_MEMORY_TOKEN`.
+9. Run `coffer-memory audit verify`. If it reports a missing anchor, run
+   `coffer-memory audit seal` once, then verify again.
+10. Start `coffer` and `coffer-memory`, then check `GET /v1/health` on both and
+    run `coffer-memory check`.
+
 ## [0.1.0] - 2026-12-05
 
 First public release.
@@ -35,4 +108,5 @@ First public release.
 - No redirect following on HTTP actions; URLs are fixed to configured origins.
 - Memory database rows are authenticated; tampered rows are ignored or rejected.
 
+[0.2.0]: https://github.com/RabinApps/coffer/releases/tag/v0.2.0
 [0.1.0]: https://github.com/RabinApps/coffer/releases/tag/v0.1.0

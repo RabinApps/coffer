@@ -66,13 +66,11 @@ cat > "$TMP/config.json" <<'EOF'
   "openbao_addr": "http://127.0.0.1:8200",
   "token_file": "/config/token",
   "audit_log": "/tmp/coffer-audit.log",
+  "allow_remote": true,
   "agents": {}
 }
 EOF
 
-KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-printf 'coffer-key-v1:aes-256-gcm:%s\n' "$KEY" > "$TMP/memory.key"
-chmod 644 "$TMP/memory.key"
 
 cat > "$TMP/memory.json" <<EOF
 {
@@ -100,6 +98,17 @@ if [ "$RUNTIME" = "docker" ]; then
 else
   container build -t coffer:smoke .
 fi
+
+# Generate the memory key inside the image. It is then owned by the service
+# user with mode 600, which the memory service requires.
+run_image() {
+  if [ "$RUNTIME" = "docker" ]; then
+    docker run --rm --volume "$TMP:/config" coffer:smoke "$@"
+  else
+    container run --rm --volume "$TMP:/config" coffer:smoke "$@"
+  fi
+}
+run_image coffer-memory keygen --out /config/memory.key >/dev/null
 
 # --- Broker -----------------------------------------------------------------
 start "$BROKER_NAME" "$BROKER_PORT" 8300 coffer --config /config/config.json
@@ -143,11 +152,11 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
   -d '{"kind":"note","key":"bad","value":{"password":"hunter2"}}')"
 [ "$code" = "400" ]
 
-for db in "$TMP/memory.db" "$TMP/memory.db-wal"; do
-  if [ -r "$db" ] && grep -a -q "$VALUE" "$db"; then
-    echo "plaintext leaked into $db" >&2
-    exit 1
-  fi
-done
+# Scan the database from inside the image: the files belong to the service
+# user, so the host may not be able to read them. grep exits 0 only on a match.
+if run_image sh -c "grep -a -q '$VALUE' /config/memory.db /config/memory.db-wal 2>/dev/null"; then
+  echo "plaintext leaked into the memory database" >&2
+  exit 1
+fi
 
 echo "container smoke test passed"

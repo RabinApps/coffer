@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 pub const SUITE: &str = "aes-256-gcm";
@@ -24,8 +24,14 @@ pub struct Cipher {
 }
 
 impl Cipher {
+    /// Writes a new key file with mode 0600.
+    ///
+    /// Without `force` an existing file is never touched. With `force` the old
+    /// key is first copied to `<path>.bak-<UTC timestamp>` (mode 0600, fsynced)
+    /// so that data sealed under it stays recoverable, then replaced atomically.
     pub fn generate_key_file(path: &Path, force: bool) -> Result<()> {
-        if path.exists() && !force {
+        let exists = path.exists();
+        if exists && !force {
             bail!(
                 "key file already exists: {} (pass --force to overwrite)",
                 path.display()
@@ -38,56 +44,64 @@ impl Cipher {
         key.zeroize();
 
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-                restrict_dir(parent);
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                create_private_dir(parent)?;
             }
         }
 
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        if exists {
+            let backup = backup_path(path);
+            let old = std::fs::read(path)
+                .with_context(|| format!("read existing key file: {}", path.display()))?;
+            write_private_file(&backup, &old, true)
+                .with_context(|| format!("write key backup: {}", backup.display()))?;
+            tracing::info!(backup = %backup.display(), "backed up existing key file");
+
+            // Write the replacement beside the target and rename it over the
+            // old file, so the new key is always created with mode 0600 and the
+            // swap is atomic.
+            let tmp = path.with_file_name(format!(
+                ".{}.tmp-{}",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                std::process::id()
+            ));
+            write_private_file(&tmp, contents.as_bytes(), true)?;
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("replace key file: {}", path.display()))?;
+        } else {
+            write_private_file(path, contents.as_bytes(), true)
+                .with_context(|| format!("create key file: {}", path.display()))?;
         }
-        use std::io::Write;
-        let mut file = options
-            .open(path)
-            .with_context(|| format!("create key file: {}", path.display()))?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        restrict_file(path);
         Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
+        check_permissions(path)?;
+
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read key file: {}", path.display()))?;
         let raw = raw.trim();
-
-        check_permissions(path)?;
 
         let encoded = raw
             .strip_prefix(&format!("{KEY_PREFIX}:{SUITE}:"))
             .or_else(|| raw.strip_prefix(&format!("{KEY_PREFIX}:")))
             .unwrap_or(raw);
 
-        let bytes = URL_SAFE_NO_PAD
+        let mut bytes = URL_SAFE_NO_PAD
             .decode(encoded)
             .or_else(|_| STANDARD.decode(encoded))
             .context("decode key file (expected base64)")?;
         if bytes.len() != KEY_LEN {
+            let found = bytes.len();
+            bytes.zeroize();
             bail!(
-                "key file must contain {KEY_LEN} bytes, found {}",
-                bytes.len()
+                "key file {} must contain exactly {KEY_LEN} bytes after decoding, found {found}",
+                path.display()
             );
         }
 
         let mut key = [0u8; KEY_LEN];
         key.copy_from_slice(&bytes);
-        let mut bytes = bytes;
         bytes.zeroize();
         Ok(Self { key })
     }
@@ -152,6 +166,7 @@ impl Drop for Cipher {
     }
 }
 
+/// Refuses a key file that any user other than the owner can read or write.
 fn check_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -162,10 +177,10 @@ fn check_permissions(path: &Path) -> Result<()> {
             .mode()
             & 0o777;
         if mode & 0o077 != 0 {
-            tracing::warn!(
-                path = %path.display(),
-                mode = format!("{mode:o}"),
-                "key file is readable by other users; run: chmod 600 <key>"
+            bail!(
+                "key file {} has mode {mode:o} and is accessible to other users; run: chmod 600 {}",
+                path.display(),
+                path.display()
             );
         }
     }
@@ -174,36 +189,45 @@ fn check_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restrict_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "could not chmod 600 the key file; check its permissions"
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+fn backup_path(path: &Path) -> PathBuf {
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bak-{stamp}"));
+    path.with_file_name(name)
 }
 
-fn restrict_dir(path: &Path) {
+/// Creates `path` (which must not already exist) with mode 0600 and writes
+/// `contents`, fsyncing before returning. `create_new` prevents clobbering.
+fn write_private_file(path: &Path, contents: &[u8], create_new: bool) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(create_new);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "could not chmod 700 the key directory; check its permissions"
-            );
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Creates a missing parent directory with mode 0700. Existing directories are
+/// never modified.
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("create {}", path.display()))
 }
 
 #[cfg(test)]
@@ -257,8 +281,62 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("memory.key");
         Cipher::generate_key_file(&path, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
         assert!(Cipher::generate_key_file(&path, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn force_backs_up_old_key_with_mode_0600() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("memory.key");
+        Cipher::generate_key_file(&path, false).unwrap();
+        let old = std::fs::read(&path).unwrap();
+
         Cipher::generate_key_file(&path, true).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), old);
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("memory.key.bak-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one backup");
+        let stamp = backups[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches("memory.key.bak-")
+            .to_string();
+        assert_eq!(stamp.len(), 14);
+        assert!(stamp.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), old);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn creates_missing_parent_dir_private() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new().unwrap();
+            let parent = dir.path().join("keys");
+            let path = parent.join("memory.key");
+            Cipher::generate_key_file(&path, false).unwrap();
+            let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
     }
 
     #[cfg(unix)]
@@ -270,5 +348,39 @@ mod tests {
         Cipher::generate_key_file(&path, false).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_group_or_world_readable_key() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o640, 0o604, 0o666] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("memory.key");
+            Cipher::generate_key_file(&path, false).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = Cipher::load(&path)
+                .err()
+                .expect("load must fail")
+                .to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("chmod 600"), "{error}");
+        }
+    }
+
+    #[test]
+    fn refuses_wrong_length_key() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("memory.key");
+        let short = format!(
+            "{KEY_PREFIX}:{SUITE}:{}\n",
+            URL_SAFE_NO_PAD.encode([7u8; 16])
+        );
+        write_private_file(&path, short.as_bytes(), true).unwrap();
+        let error = Cipher::load(&path)
+            .err()
+            .expect("load must fail")
+            .to_string();
+        assert!(error.contains("exactly 32 bytes"), "{error}");
     }
 }

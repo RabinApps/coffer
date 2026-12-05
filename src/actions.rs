@@ -1,12 +1,20 @@
 use crate::config::ActionSpec;
-use crate::render::{ensure_same_origin, render};
+use crate::redact::Redactor;
+use crate::render::{ensure_same_origin, render, Encoding};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-const MAX_BODY: usize = 64 * 1024;
+/// Longest output returned to the agent, in characters.
+const MAX_OUTPUT: usize = 64 * 1024;
+
+/// Raw bytes read per stream before redaction. Redaction runs on this buffer
+/// and the result is cut to `MAX_OUTPUT` afterwards. A secret that crosses the
+/// final cut is therefore already replaced, not leaked as a prefix.
+const MAX_RAW: usize = 2 * MAX_OUTPUT;
 
 #[derive(Debug)]
 pub struct ActionFailure {
@@ -30,25 +38,77 @@ impl ActionFailure {
     }
 }
 
-async fn read_body(mut response: reqwest::Response) -> Result<(String, bool), ActionFailure> {
-    let mut body = Vec::new();
-    let mut truncated = false;
+/// Maps a render error to a reason the audit log can record. A placeholder
+/// that names a KV field the secret does not have is reported as
+/// `missing_field`, so a renamed or absent field is easy to spot.
+fn render_failure(error: anyhow::Error) -> ActionFailure {
+    if error
+        .to_string()
+        .starts_with("missing value for placeholder")
+    {
+        ActionFailure::failed("missing_field")
+    } else {
+        ActionFailure::failed("render")
+    }
+}
 
+fn timeout_of(seconds: f64) -> Result<Duration, ActionFailure> {
+    Duration::try_from_secs_f64(seconds).map_err(|_| ActionFailure::failed("timeout"))
+}
+
+/// Redacts a raw capture, then cuts it to the output limit.
+/// Returns the text and whether anything was cut.
+fn finish_text(raw: &[u8], raw_overflow: bool, redactor: &Redactor) -> (String, bool) {
+    let redacted = redactor.redact(&String::from_utf8_lossy(raw));
+    let over_limit = redacted.chars().count() > MAX_OUTPUT;
+    let text: String = redacted.chars().take(MAX_OUTPUT).collect();
+    (text, raw_overflow || over_limit)
+}
+
+/// Reads a stream, keeping at most `limit` bytes. It keeps reading past the
+/// limit, so the child never blocks on a full pipe and the timeout still
+/// governs it.
+async fn read_capped<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut kept = Vec::new();
+    let mut overflow = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len());
+        if read <= room {
+            kept.extend_from_slice(&chunk[..read]);
+        } else {
+            kept.extend_from_slice(&chunk[..room]);
+            overflow = true;
+        }
+    }
+    Ok((kept, overflow))
+}
+
+async fn read_http_body(mut response: reqwest::Response) -> Result<(Vec<u8>, bool), ActionFailure> {
+    let mut body = Vec::new();
+    let mut overflow = false;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| ActionFailure::failed("http_body"))?
     {
-        if body.len() + chunk.len() > MAX_BODY {
-            let remaining = MAX_BODY - body.len();
-            body.extend_from_slice(&chunk[..remaining]);
-            truncated = true;
+        let room = MAX_RAW.saturating_sub(body.len());
+        if chunk.len() <= room {
+            body.extend_from_slice(&chunk);
+        } else {
+            body.extend_from_slice(&chunk[..room]);
+            overflow = true;
             break;
         }
-        body.extend_from_slice(&chunk);
     }
-
-    Ok((String::from_utf8_lossy(&body).into_owned(), truncated))
+    Ok((body, overflow))
 }
 
 pub async fn run_http(
@@ -56,6 +116,7 @@ pub async fn run_http(
     action: &ActionSpec,
     fields: &BTreeMap<String, Value>,
     params: &BTreeMap<String, Value>,
+    redactor: &Redactor,
 ) -> Result<Value, ActionFailure> {
     let ActionSpec::Http {
         method,
@@ -68,8 +129,10 @@ pub async fn run_http(
         return Err(ActionFailure::failed("invalid_action"));
     };
 
-    let rendered_url = render(url, fields, params, true, true, true)
-        .map_err(|_| ActionFailure::failed("render"))?;
+    // Path and query values are URL-encoded, so a parameter cannot add path
+    // segments or query fields beyond the one it fills.
+    let rendered_url =
+        render(url, fields, params, true, true, Encoding::UrlComponent).map_err(render_failure)?;
     ensure_same_origin(url, &rendered_url)
         .map_err(|_| ActionFailure::forbidden("url_origin_changed"))?;
 
@@ -79,17 +142,19 @@ pub async fn run_http(
             .map_err(|_| ActionFailure::failed("header_name"))?;
         // Parameters are deliberately not allowed in headers: a caller must
         // not be able to smuggle data into (or out of) an authenticated header.
-        let value = render(value, fields, params, false, true, false)
-            .map_err(|_| ActionFailure::failed("render"))?;
+        let value =
+            render(value, fields, params, false, true, Encoding::Raw).map_err(render_failure)?;
         let value =
             HeaderValue::from_str(&value).map_err(|_| ActionFailure::failed("header_value"))?;
         header_map.insert(name, value);
     }
 
+    // Bodies are JSON, so every inserted value is escaped for a JSON string.
+    // A value cannot close the string and add fields.
     let body = match body {
         Some(template) => Some(
-            render(template, fields, params, true, true, false)
-                .map_err(|_| ActionFailure::failed("render"))?,
+            render(template, fields, params, true, true, Encoding::JsonString)
+                .map_err(render_failure)?,
         ),
         None => None,
     };
@@ -100,7 +165,7 @@ pub async fn run_http(
     let mut request = client
         .request(method, rendered_url.as_str())
         .headers(header_map)
-        .timeout(Duration::from_secs_f64(*timeout));
+        .timeout(timeout_of(*timeout)?);
     if let Some(body) = body {
         request = request.body(body);
     }
@@ -121,11 +186,12 @@ pub async fn run_http(
         })
         .collect();
 
-    let (body, truncated) = read_body(response).await?;
+    let (raw, raw_overflow) = read_http_body(response).await?;
+    let (text, truncated) = finish_text(&raw, raw_overflow, redactor);
     let mut result = json!({
         "status": status,
         "headers": response_headers,
-        "body": body,
+        "body": text,
         "truncated": truncated,
     });
     if status >= 400 {
@@ -138,6 +204,7 @@ pub async fn run_exec(
     action: &ActionSpec,
     fields: &BTreeMap<String, Value>,
     params: &BTreeMap<String, Value>,
+    redactor: &Redactor,
 ) -> Result<Value, ActionFailure> {
     let ActionSpec::Exec {
         command,
@@ -149,22 +216,29 @@ pub async fn run_exec(
         return Err(ActionFailure::failed("invalid_action"));
     };
 
-    let command: Vec<String> = command
+    // command[0] is validated to contain no placeholders, so it is used as
+    // written. Parameters can only fill the arguments after it.
+    let program = command
+        .first()
+        .ok_or_else(|| ActionFailure::failed("command"))?;
+    let args: Vec<String> = command[1..]
         .iter()
-        .map(|argument| render(argument, fields, params, *allow_params, true, false))
+        .map(|argument| render(argument, fields, params, *allow_params, true, Encoding::Raw))
         .collect::<anyhow::Result<_>>()
-        .map_err(|_| ActionFailure::failed("render"))?;
+        .map_err(render_failure)?;
 
     let stdin_text = match stdin {
         Some(template) => Some(
-            render(template, fields, params, *allow_params, true, false)
-                .map_err(|_| ActionFailure::failed("render"))?,
+            render(template, fields, params, *allow_params, true, Encoding::Raw)
+                .map_err(render_failure)?,
         ),
         None => None,
     };
 
-    let mut process = tokio::process::Command::new(&command[0]);
-    process.args(&command[1..]);
+    let deadline = timeout_of(*timeout)?;
+
+    let mut process = tokio::process::Command::new(program);
+    process.args(&args);
     process.env_clear();
     process.env(
         "PATH",
@@ -184,33 +258,57 @@ pub async fn run_exec(
     let mut child = process
         .spawn()
         .map_err(|_| ActionFailure::failed("spawn"))?;
+    let stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
 
-    if let Some(text) = stdin_text {
-        if let Some(mut pipe) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            pipe.write_all(text.as_bytes())
-                .await
-                .map_err(|_| ActionFailure::failed("stdin"))?;
-        }
-    }
+    // Writing stdin, reading both outputs, and waiting share one deadline. A
+    // child that never reads its stdin therefore cannot hold the request open.
+    let run = async {
+        let write_stdin = async {
+            if let (Some(mut pipe), Some(text)) = (stdin_pipe, stdin_text) {
+                // A child that exits without reading closes the pipe. That is
+                // the child's choice, and its exit status reports the outcome.
+                let _ = pipe.write_all(text.as_bytes()).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let read_stdout = async {
+            match stdout_pipe.as_mut() {
+                Some(reader) => read_capped(reader, MAX_RAW).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let read_stderr = async {
+            match stderr_pipe.as_mut() {
+                Some(reader) => read_capped(reader, MAX_RAW).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let ((), stdout, stderr) = tokio::join!(write_stdin, read_stdout, read_stderr);
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout?, stderr?))
+    };
 
-    let output = tokio::time::timeout(Duration::from_secs_f64(*timeout), child.wait_with_output())
-        .await
-        .map_err(|_| ActionFailure::failed("exec_timeout"))?
-        .map_err(|_| ActionFailure::failed("exec"))?;
+    let (status, (stdout_raw, stdout_overflow), (stderr_raw, stderr_overflow)) =
+        match tokio::time::timeout(deadline, run).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(_)) => return Err(ActionFailure::failed("exec")),
+            Err(_) => {
+                // Explicit kill: kill_on_drop would also do this, but a timed
+                // out child should be gone before the response is sent.
+                let _ = child.start_kill();
+                return Err(ActionFailure::failed("exec_timeout"));
+            }
+        };
 
-    let stdout: String = String::from_utf8_lossy(&output.stdout)
-        .chars()
-        .take(MAX_BODY)
-        .collect();
-    let stderr: String = String::from_utf8_lossy(&output.stderr)
-        .chars()
-        .take(MAX_BODY)
-        .collect();
+    let (stdout, stdout_cut) = finish_text(&stdout_raw, stdout_overflow, redactor);
+    let (stderr, stderr_cut) = finish_text(&stderr_raw, stderr_overflow, redactor);
 
     Ok(json!({
-        "exit_code": output.status.code().unwrap_or(-1),
+        "exit_code": status.code().unwrap_or(-1),
         "stdout": stdout,
         "stderr": stderr,
+        "truncated": stdout_cut || stderr_cut,
     }))
 }

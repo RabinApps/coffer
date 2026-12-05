@@ -34,18 +34,31 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the HTTP service (default when no subcommand is given).
+    ///
+    /// Binding a non-loopback address requires `allow_remote` in the config.
     Serve {
-        /// Override the listen address (for example 127.0.0.1:8301).
+        /// Override the listen address (for example 127.0.0.1:8301). Refused
+        /// when it is non-loopback and `allow_remote` is false.
         #[arg(long, env = "COFFER_MEMORY_LISTEN")]
         listen: Option<String>,
     },
     /// Speak MCP over stdin/stdout for one agent.
+    ///
+    /// The agent token is read from, in order: --token-file, --token
+    /// (deprecated), then the COFFER_MEMORY_TOKEN environment variable.
+    /// Prefer --token-file or the environment variable: argv values are
+    /// visible to other users in process listings (ps).
     Mcp {
         #[arg(long, env = "COFFER_MEMORY_AGENT")]
         agent: String,
-        /// Prefer the COFFER_MEMORY_TOKEN environment variable over argv.
-        #[arg(long, env = "COFFER_MEMORY_TOKEN", hide_env_values = true)]
-        token: String,
+        /// Read the agent token from a file (trailing newline trimmed). The
+        /// file must not be readable by group or others (chmod 600).
+        #[arg(long, value_name = "PATH", conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+        /// DEPRECATED: pass the agent token on argv. Argv tokens are visible
+        /// in process listings. Use --token-file or COFFER_MEMORY_TOKEN.
+        #[arg(long, value_name = "TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Generate a 256-bit AES-256-GCM key file.
     Keygen {
@@ -58,6 +71,21 @@ enum Command {
     HashToken,
     /// Validate the configuration, key, and database, then exit.
     Check,
+    /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
+    Migrate,
+    /// Inspect or seal the audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// Verify the hash chain and the anchor. Exits non-zero on any mismatch.
+    Verify,
+    /// Write the anchor from a log that verifies. Use once after upgrading.
+    Seal,
 }
 
 #[tokio::main]
@@ -105,14 +133,65 @@ async fn main() -> Result<()> {
                     "db_path": build.config.db_path,
                     "key_file": build.config.key_file,
                     "audit_log": build.config.audit_log,
+                    "legacy_memories": build.store.legacy_count()?,
                     "agents": build.config.agents.keys().collect::<Vec<_>>(),
                     "listen": format!("{}:{}", build.config.listen, build.config.port),
                 }))?
             );
             Ok(())
         }
+        Command::Migrate => {
+            let build = memory::build(&config_path)?;
+            let before = build.store.legacy_count()?;
+            let rewritten = build.store.migrate_legacy()?;
+            build
+                .audit
+                .append(json!({
+                    "event": "memory_migrate",
+                    "rewritten": rewritten,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "legacy_before": before,
+                    "rewritten": rewritten,
+                    "legacy_after": build.store.legacy_count()?,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Audit { action } => {
+            // Config only: `build` would refuse a log whose anchor is out of step,
+            // and sealing is the way to bring such a log back.
+            let config = memory::load_config(&config_path)?;
+            let path = &config.audit_log;
+            let verified = match action {
+                AuditAction::Verify => memory::audit::verify(path)?,
+                AuditAction::Seal => memory::audit::seal(path)?,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "audit_log": path,
+                    "entries": verified.entries,
+                    "head": verified.head,
+                }))?
+            );
+            Ok(())
+        }
         Command::Serve { listen } => {
             let build = memory::build(&config_path)?;
+            let legacy = build.store.legacy_count()?;
+            if legacy > 0 {
+                tracing::warn!(
+                    legacy,
+                    "memories sealed under the 0.1.0 AAD are still readable; run `coffer-memory migrate`"
+                );
+            }
             let bind =
                 listen.unwrap_or_else(|| format!("{}:{}", build.config.listen, build.config.port));
             let addr: SocketAddr = bind
@@ -120,6 +199,12 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("invalid listen address: {bind}"))?;
 
             if !addr.ip().is_loopback() {
+                if !build.config.allow_remote {
+                    anyhow::bail!(
+                        "refusing to listen on non-loopback address {addr}: set \"allow_remote\": \
+                         true in the memory config to opt in"
+                    );
+                }
                 tracing::warn!(
                     %addr,
                     "coffer-memory is bound to a non-loopback address; terminate TLS at a \
@@ -132,20 +217,69 @@ async fn main() -> Result<()> {
             let state = MemoryState::new(build.config_store, build.store, build.audit);
             memory::server::serve(addr, state).await
         }
-        Command::Mcp { agent, token } => {
+        Command::Mcp {
+            agent,
+            token_file,
+            token,
+        } => {
+            let token = resolve_token(token_file.as_deref().map(expand).as_deref(), token)?;
             let build = memory::build(&config_path)?;
-            let agent_config = memory::auth::authenticate_named(&build.config, &agent, &token)
+            memory::auth::authenticate_named(&build.config, &agent, &token)
                 .ok_or_else(|| anyhow::anyhow!("invalid agent name or token"))?;
-            let server = McpServer::new(
-                agent,
-                agent_config.clone(),
-                build.store,
-                build.audit,
-                build.config.limits.clone(),
-            );
+            let server =
+                McpServer::new(agent, &token, build.config_store, build.store, build.audit);
             server.run().await
         }
     }
+}
+
+/// Resolve the MCP agent token: --token-file, then the deprecated --token
+/// argv value, then COFFER_MEMORY_TOKEN.
+fn resolve_token(token_file: Option<&std::path::Path>, token: Option<String>) -> Result<String> {
+    if let Some(path) = token_file {
+        return read_token_file(path);
+    }
+    if let Some(token) = token {
+        eprintln!(
+            "warning: --token is deprecated. Argv tokens are visible to other users in process \
+             listings (ps). Use --token-file or COFFER_MEMORY_TOKEN instead."
+        );
+        return Ok(token);
+    }
+    match std::env::var("COFFER_MEMORY_TOKEN") {
+        Ok(token) if !token.is_empty() => Ok(token),
+        _ => anyhow::bail!(
+            "no agent token: pass --token-file <path>, set COFFER_MEMORY_TOKEN, or use the \
+             deprecated --token"
+        ),
+    }
+}
+
+/// Read a token from a file. On unix the file is refused if group or other
+/// users can read it.
+fn read_token_file(path: &std::path::Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open token file: {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "token file {} is readable by group or others (mode {:o}); run chmod 600",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("read token file: {}", path.display()))?;
+    let token = raw.trim_end_matches(['\r', '\n']).to_string();
+    if token.is_empty() {
+        anyhow::bail!("token file {} is empty", path.display());
+    }
+    Ok(token)
 }
 
 fn expand(path: &std::path::Path) -> PathBuf {

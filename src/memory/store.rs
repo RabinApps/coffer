@@ -5,10 +5,47 @@ use anyhow::{bail, Context, Result};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Longest accepted TTL: ten years.
+const MAX_TTL_SECONDS: i64 = 315_360_000;
+/// Rows fetched per keyset page while scanning for list and search results.
+const SCAN_BATCH: usize = 200;
+/// Schema version of rows sealed with the legacy `agent\x1fnamespace\x1fkey` AAD.
+const SCHEMA_LEGACY: i64 = 1;
+/// Schema version of rows sealed with the metadata-binding AAD.
+const SCHEMA_CURRENT: i64 = 2;
+const AAD_V2_TAG: &str = "coffer-memory:aad:v2";
+
+/// Errors caused by the caller's input rather than by storage or crypto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The agent already holds `limit` live memories.
+    QuotaExceeded { limit: i64 },
+    /// The request is well-formed but not acceptable; the message is safe to show.
+    Invalid(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QuotaExceeded { limit } => {
+                write!(formatter, "memory limit reached ({limit} per agent)")
+            }
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+fn invalid<T>(message: impl Into<String>) -> Result<T> {
+    Err(StoreError::Invalid(message.into()).into())
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,10 +99,10 @@ struct RawRow {
     created_at: String,
     updated_at: String,
     expires_at: Option<String>,
+    schema_version: i64,
 }
 
-const SELECT_COLUMNS: &str =
-    "id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at";
+const SELECT_COLUMNS: &str = "id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version";
 
 #[derive(Clone)]
 pub struct MemoryStore {
@@ -113,9 +150,12 @@ impl MemoryStore {
                 ON memories (agent_id, namespace, key);
             CREATE INDEX IF NOT EXISTS memories_agent_updated
                 ON memories (agent_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS memories_agent_namespace_kind
+                ON memories (agent_id, namespace, kind);
             "#,
         )
         .context("migrate memory database")?;
+        ensure_schema_version_column(&conn).context("migrate memory database")?;
 
         restrict_file(path);
 
@@ -138,26 +178,14 @@ impl MemoryStore {
             self.inner.limits.max_value_bytes,
         )?;
 
-        let ttl = match input.ttl_seconds {
-            Some(ttl) if ttl <= 0 => bail!("ttl_seconds must be positive"),
-            Some(ttl) => Some(ttl),
-            None => None,
-        };
-
         let now = now_string();
-        let expires_at = ttl.map(|ttl| {
-            (Utc::now() + ChronoDuration::seconds(ttl)).to_rfc3339_opts(SecondsFormat::Secs, true)
-        });
-        let aad = associated_data(agent, &input.namespace, &input.key);
+        let expires_at = expiry_for(input.ttl_seconds)?;
         let plaintext = serde_json::to_string(&input.value).context("encode memory value")?;
-        let value_enc = self
-            .inner
-            .cipher
-            .seal(plaintext.as_bytes(), aad.as_bytes())?;
         let tags = serde_json::to_string(&input.tags).context("encode tags")?;
 
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin memory transaction")?;
+        purge_expired(&tx, &now)?;
 
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -171,33 +199,44 @@ impl MemoryStore {
         let (id, created_at, existed) = match existing {
             Some((id, created_at)) => (id, created_at, true),
             None => {
-                let count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM memories WHERE agent_id = ?1",
-                        params![agent],
-                        |row| row.get(0),
-                    )
-                    .context("count memories")?;
+                let count = live_count(&tx, agent, &now)?;
                 if count >= self.inner.limits.max_memories_per_agent {
-                    bail!(
-                        "memory limit reached ({} per agent)",
-                        self.inner.limits.max_memories_per_agent
-                    );
+                    return Err(StoreError::QuotaExceeded {
+                        limit: self.inner.limits.max_memories_per_agent,
+                    }
+                    .into());
                 }
                 (Uuid::new_v4().to_string(), now.clone(), false)
             }
         };
 
+        // The id and created_at are final here, so the AAD matches the row
+        // that is about to be written, field for field.
+        let aad = aad_v2(&AadV2 {
+            id: &id,
+            agent,
+            namespace: &input.namespace,
+            key: &input.key,
+            kind: &input.kind,
+            tags: &tags,
+            created_at: &created_at,
+            expires_at: expires_at.as_deref(),
+        });
+        let value_enc = self
+            .inner
+            .cipher
+            .seal(plaintext.as_bytes(), aad.as_bytes())?;
+
         if existed {
             tx.execute(
-                "UPDATE memories SET kind = ?2, value_enc = ?3, tags = ?4, updated_at = ?5, expires_at = ?6 WHERE id = ?1",
-                params![id, input.kind, value_enc, tags, now, expires_at],
+                "UPDATE memories SET kind = ?2, value_enc = ?3, tags = ?4, updated_at = ?5, expires_at = ?6, schema_version = ?7 WHERE id = ?1",
+                params![id, input.kind, value_enc, tags, now, expires_at, SCHEMA_CURRENT],
             )
             .context("update memory")?;
         } else {
             tx.execute(
-                "INSERT INTO memories (id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO memories (id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id,
                     agent,
@@ -208,7 +247,8 @@ impl MemoryStore {
                     tags,
                     created_at,
                     now,
-                    expires_at
+                    expires_at,
+                    SCHEMA_CURRENT
                 ],
             )
             .context("insert memory")?;
@@ -247,11 +287,96 @@ impl MemoryStore {
         }
     }
 
+    /// Return matching memories. Rows that cannot be decrypted are skipped and
+    /// logged; use [`MemoryStore::list_with_skips`] to learn how many.
     pub fn list(&self, agent: &str, filter: &ListFilter) -> Result<Vec<MemoryRecord>> {
+        Ok(self.list_with_skips(agent, filter)?.0)
+    }
+
+    /// Return matching memories plus the number of rows skipped because they
+    /// failed to decrypt or decode. Only rows examined before the page filled
+    /// are counted.
+    pub fn list_with_skips(
+        &self,
+        agent: &str,
+        filter: &ListFilter,
+    ) -> Result<(Vec<MemoryRecord>, usize)> {
         let limit = filter.limit.clamp(1, 500);
         let offset = filter.offset.min(100_000);
-        let scan = self.inner.limits.scan_limit.max((limit + offset) as i64);
+        let wanted = offset + limit;
+        let now = now_string();
+        {
+            let conn = self.inner.conn.lock().expect("memory database poisoned");
+            purge_expired(&conn, &now)?;
+        }
 
+        let needle = filter
+            .query
+            .as_ref()
+            .map(|query| query.to_lowercase())
+            .filter(|query| !query.is_empty());
+
+        let mut cursor: Option<(String, String)> = None;
+        let mut matched = 0usize;
+        let mut skipped = 0usize;
+        let mut records = Vec::new();
+
+        'scan: loop {
+            let batch = self.fetch_batch(agent, filter, &now, cursor.as_ref())?;
+            let batch_len = batch.len();
+            if let Some(last) = batch.last() {
+                cursor = Some((last.updated_at.clone(), last.id.clone()));
+            }
+
+            // Decryption runs here, outside the database mutex.
+            for raw in batch {
+                if is_expired(&raw, &now) {
+                    continue;
+                }
+                let id = raw.id.clone();
+                let record = match self.decode(raw) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        skipped += 1;
+                        tracing::warn!(
+                            memory_id = %id,
+                            error = %format!("{error:#}"),
+                            "skipping unreadable memory row"
+                        );
+                        continue;
+                    }
+                };
+                if let Some(needle) = &needle {
+                    if !matches_needle(&record, needle) {
+                        continue;
+                    }
+                }
+                if matched >= offset {
+                    records.push(record);
+                }
+                matched += 1;
+                if matched >= wanted {
+                    break 'scan;
+                }
+            }
+
+            if batch_len < SCAN_BATCH {
+                break;
+            }
+        }
+
+        Ok((records, skipped))
+    }
+
+    /// Fetch one keyset page ordered by (updated_at DESC, id ASC). Namespace,
+    /// kind, liveness, and the cursor are all applied in SQL.
+    fn fetch_batch(
+        &self,
+        agent: &str,
+        filter: &ListFilter,
+        now: &str,
+        cursor: Option<&(String, String)>,
+    ) -> Result<Vec<RawRow>> {
         let mut sql = format!("SELECT {SELECT_COLUMNS} FROM memories WHERE agent_id = ?1");
         let mut args: Vec<String> = vec![agent.to_string()];
         if let Some(namespace) = &filter.namespace {
@@ -262,55 +387,35 @@ impl MemoryStore {
             args.push(kind.clone());
             sql.push_str(&format!(" AND kind = ?{}", args.len()));
         }
-        args.push(scan.to_string());
+        args.push(now.to_string());
         sql.push_str(&format!(
-            " ORDER BY updated_at DESC, id LIMIT ?{}",
+            " AND (expires_at IS NULL OR expires_at >= ?{})",
             args.len()
+        ));
+        if let Some((updated_at, id)) = cursor {
+            args.push(updated_at.clone());
+            let updated = args.len();
+            args.push(id.clone());
+            let id_index = args.len();
+            sql.push_str(&format!(
+                " AND (updated_at < ?{updated} OR (updated_at = ?{updated} AND id > ?{id_index}))"
+            ));
+        }
+        sql.push_str(&format!(
+            " ORDER BY updated_at DESC, id ASC LIMIT {SCAN_BATCH}"
         ));
 
         let conn = self.inner.conn.lock().expect("memory database poisoned");
-        let mut statement = conn.prepare(&sql).context("prepare memory list")?;
+        let mut statement = conn.prepare(&sql).context("prepare memory scan")?;
         let rows = statement
             .query_map(
                 params_from_iter(args.iter().map(|value| value.as_str())),
                 raw_from_row,
             )
-            .context("query memories")?;
-
-        let now = now_string();
-        let needle = filter
-            .query
-            .as_ref()
-            .map(|query| query.to_lowercase())
-            .filter(|query| !query.is_empty());
-
-        let mut records = Vec::new();
-        for row in rows {
-            let raw = row.context("read memory row")?;
-            if is_expired(&raw, &now) {
-                continue;
-            }
-            let record = self.decode(raw)?;
-            if let Some(needle) = &needle {
-                let mut haystack = format!(
-                    "{} {} {}",
-                    record.key,
-                    record.tags.join(" "),
-                    serde_json::to_string(&record.value).unwrap_or_default()
-                )
-                .to_lowercase();
-                haystack.push(' ');
-                haystack.push_str(&record.kind.to_lowercase());
-                haystack.push(' ');
-                haystack.push_str(&record.namespace.to_lowercase());
-                if !haystack.contains(needle) {
-                    continue;
-                }
-            }
-            records.push(record);
-        }
-
-        Ok(records.into_iter().skip(offset).take(limit).collect())
+            .context("query memories")?
+            .collect::<rusqlite::Result<Vec<RawRow>>>()
+            .context("read memory rows")?;
+        Ok(rows)
     }
 
     pub fn forget(&self, agent: &str, id: &str) -> Result<bool> {
@@ -324,18 +429,92 @@ impl MemoryStore {
         Ok(deleted > 0)
     }
 
+    /// Count live (unexpired) memories for an agent.
     pub fn count(&self, agent: &str) -> Result<i64> {
         let conn = self.inner.conn.lock().expect("memory database poisoned");
+        live_count(&conn, agent, &now_string())
+    }
+
+    /// Count rows still sealed with the legacy AAD.
+    pub fn legacy_count(&self) -> Result<i64> {
+        let conn = self.inner.conn.lock().expect("memory database poisoned");
         conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE agent_id = ?1",
-            params![agent],
+            "SELECT COUNT(*) FROM memories WHERE schema_version = ?1",
+            params![SCHEMA_LEGACY],
             |row| row.get(0),
         )
-        .context("count memories")
+        .context("count legacy memories")
+    }
+
+    /// Re-seal every legacy row under the v2 AAD in one transaction. If any
+    /// legacy row fails to decrypt, nothing is changed and the error names the
+    /// row. Returns the number of rows rewritten.
+    pub fn migrate_legacy(&self) -> Result<usize> {
+        let mut conn = self.inner.conn.lock().expect("memory database poisoned");
+        let tx = conn.transaction().context("begin legacy migration")?;
+
+        let rows = tx
+            .prepare(&format!(
+                "SELECT {SELECT_COLUMNS} FROM memories WHERE schema_version = ?1"
+            ))
+            .context("prepare legacy migration")?
+            .query_map(params![SCHEMA_LEGACY], raw_from_row)
+            .context("query legacy memories")?
+            .collect::<rusqlite::Result<Vec<RawRow>>>()
+            .context("read legacy memories")?;
+
+        let mut rewritten = 0usize;
+        for raw in &rows {
+            let legacy = legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key);
+            let plaintext = self
+                .inner
+                .cipher
+                .open(&raw.value_enc, legacy.as_bytes())
+                .with_context(|| {
+                    format!(
+                        "legacy memory {} failed to decrypt; migration rolled back",
+                        raw.id
+                    )
+                })?;
+
+            let aad = aad_v2(&AadV2 {
+                id: &raw.id,
+                agent: &raw.agent_id,
+                namespace: &raw.namespace,
+                key: &raw.key,
+                kind: &raw.kind,
+                tags: &raw.tags,
+                created_at: &raw.created_at,
+                expires_at: raw.expires_at.as_deref(),
+            });
+            let value_enc = self.inner.cipher.seal(&plaintext, aad.as_bytes())?;
+            rewritten += tx
+                .execute(
+                    "UPDATE memories SET value_enc = ?2, schema_version = ?3 WHERE id = ?1 AND schema_version = ?4",
+                    params![raw.id, value_enc, SCHEMA_CURRENT, SCHEMA_LEGACY],
+                )
+                .context("rewrite legacy memory")?;
+        }
+
+        tx.commit().context("commit legacy migration")?;
+        Ok(rewritten)
     }
 
     fn decode(&self, raw: RawRow) -> Result<MemoryRecord> {
-        let aad = associated_data(&raw.agent_id, &raw.namespace, &raw.key);
+        let aad = match raw.schema_version {
+            SCHEMA_LEGACY => legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key),
+            SCHEMA_CURRENT => aad_v2(&AadV2 {
+                id: &raw.id,
+                agent: &raw.agent_id,
+                namespace: &raw.namespace,
+                key: &raw.key,
+                kind: &raw.kind,
+                tags: &raw.tags,
+                created_at: &raw.created_at,
+                expires_at: raw.expires_at.as_deref(),
+            }),
+            other => bail!("memory {} has unsupported schema version {other}", raw.id),
+        };
         let plaintext = self
             .inner
             .cipher
@@ -359,8 +538,101 @@ impl MemoryStore {
     }
 }
 
-fn associated_data(agent: &str, namespace: &str, key: &str) -> String {
+/// Legacy (schema 1) associated data. Kept only to read and migrate old rows.
+fn legacy_associated_data(agent: &str, namespace: &str, key: &str) -> String {
     format!("{agent}\u{1f}{namespace}\u{1f}{key}")
+}
+
+struct AadV2<'a> {
+    id: &'a str,
+    agent: &'a str,
+    namespace: &'a str,
+    key: &'a str,
+    kind: &'a str,
+    /// The tags column exactly as stored.
+    tags: &'a str,
+    created_at: &'a str,
+    expires_at: Option<&'a str>,
+}
+
+/// Schema 2 associated data: a JSON array binding every stored metadata field,
+/// so editing any column in the database breaks authentication.
+fn aad_v2(fields: &AadV2<'_>) -> String {
+    json!([
+        AAD_V2_TAG,
+        fields.id,
+        fields.agent,
+        fields.namespace,
+        fields.key,
+        fields.kind,
+        fields.tags,
+        fields.created_at,
+        fields.expires_at,
+    ])
+    .to_string()
+}
+
+/// Validate a TTL and return its absolute expiry time, if any.
+fn expiry_for(ttl_seconds: Option<i64>) -> Result<Option<String>> {
+    let Some(ttl) = ttl_seconds else {
+        return Ok(None);
+    };
+    if ttl <= 0 || ttl > MAX_TTL_SECONDS {
+        return invalid(format!(
+            "ttl_seconds must be between 1 and {MAX_TTL_SECONDS}"
+        ));
+    }
+    let expires = Utc::now()
+        .checked_add_signed(ChronoDuration::seconds(ttl))
+        .ok_or_else(|| StoreError::Invalid("ttl_seconds is out of range".to_string()))?;
+    Ok(Some(expires.to_rfc3339_opts(SecondsFormat::Secs, true)))
+}
+
+fn purge_expired(conn: &Connection, now: &str) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at < ?1",
+        params![now],
+    )
+    .context("purge expired memories")
+}
+
+fn live_count(conn: &Connection, agent: &str, now: &str) -> Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM memories WHERE agent_id = ?1 AND (expires_at IS NULL OR expires_at >= ?2)",
+        params![agent, now],
+        |row| row.get(0),
+    )
+    .context("count memories")
+}
+
+/// Add `schema_version` to databases created before it existed. Existing rows
+/// take the default of 1, which marks them as legacy-AAD rows.
+fn ensure_schema_version_column(conn: &Connection) -> Result<()> {
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(memories)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|column| column == "schema_version") {
+        conn.execute_batch(
+            "ALTER TABLE memories ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    Ok(())
+}
+
+fn matches_needle(record: &MemoryRecord, needle: &str) -> bool {
+    let mut haystack = format!(
+        "{} {} {}",
+        record.key,
+        record.tags.join(" "),
+        serde_json::to_string(&record.value).unwrap_or_default()
+    )
+    .to_lowercase();
+    haystack.push(' ');
+    haystack.push_str(&record.kind.to_lowercase());
+    haystack.push(' ');
+    haystack.push_str(&record.namespace.to_lowercase());
+    haystack.contains(needle)
 }
 
 fn now_string() -> String {
@@ -385,6 +657,7 @@ fn raw_from_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         expires_at: row.get(9)?,
+        schema_version: row.get(10)?,
     })
 }
 
@@ -447,16 +720,21 @@ fn restrict_dir(path: &Path) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     fn store() -> (TempDir, MemoryStore) {
+        store_with_limits(Limits::default())
+    }
+
+    fn store_with_limits(limits: Limits) -> (TempDir, MemoryStore) {
         let dir = TempDir::new().unwrap();
         let key_path = dir.path().join("memory.key");
         Cipher::generate_key_file(&key_path, false).unwrap();
         let store = MemoryStore::open(
             &dir.path().join("memory.db"),
             Cipher::load(&key_path).unwrap(),
-            Limits::default(),
+            limits,
         )
         .unwrap();
         (dir, store)
@@ -473,6 +751,65 @@ mod tests {
         }
     }
 
+    fn execute(store: &MemoryStore, sql: &str, id: &str) {
+        let conn = store.inner.conn.lock().unwrap();
+        conn.execute(sql, params![id]).unwrap();
+    }
+
+    /// Insert a row the way schema 0.1.0 sealed it.
+    fn insert_legacy(store: &MemoryStore, agent: &str, key: &str, text: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        let now = now_string();
+        let plaintext = serde_json::to_string(&json!({ "text": text })).unwrap();
+        let aad = legacy_associated_data(agent, "default", key);
+        let value_enc = store
+            .inner
+            .cipher
+            .seal(plaintext.as_bytes(), aad.as_bytes())
+            .unwrap();
+        let conn = store.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version)
+             VALUES (?1, ?2, 'default', 'note', ?3, ?4, '[\"test\"]', ?5, ?5, NULL, 1)",
+            params![id, agent, key, value_enc, now],
+        )
+        .unwrap();
+        id
+    }
+
+    /// Bulk-insert live rows with valid v2 envelopes, bypassing save() for speed.
+    fn insert_filler(store: &MemoryStore, agent: &str, count: usize, updated_at: &str) {
+        let mut conn = store.inner.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        for index in 0..count {
+            let id = Uuid::new_v4().to_string();
+            let key = format!("filler-{index}");
+            let plaintext = serde_json::to_string(&json!({ "text": "filler" })).unwrap();
+            let aad = aad_v2(&AadV2 {
+                id: &id,
+                agent,
+                namespace: "default",
+                key: &key,
+                kind: "note",
+                tags: "[]",
+                created_at: updated_at,
+                expires_at: None,
+            });
+            let value_enc = store
+                .inner
+                .cipher
+                .seal(plaintext.as_bytes(), aad.as_bytes())
+                .unwrap();
+            tx.execute(
+                "INSERT INTO memories (id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version)
+                 VALUES (?1, ?2, 'default', 'note', ?3, ?4, '[]', ?5, ?5, NULL, 2)",
+                params![id, agent, key, value_enc, updated_at],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn saves_and_gets() {
         let (_dir, store) = store();
@@ -482,6 +819,7 @@ mod tests {
         let loaded = store.get("alex", &saved.id).unwrap().unwrap();
         assert_eq!(loaded.value["text"], "conventional commits");
         assert_eq!(loaded.agent, "alex");
+        assert_eq!(store.legacy_count().unwrap(), 0);
     }
 
     #[test]
@@ -504,6 +842,7 @@ mod tests {
         let first = store.save("alex", &note("commit", "old")).unwrap();
         let second = store.save("alex", &note("commit", "new")).unwrap();
         assert_eq!(first.id, second.id);
+        assert_eq!(first.created_at, second.created_at);
         assert_eq!(store.count("alex").unwrap(), 1);
         assert_eq!(
             store.get("alex", &first.id).unwrap().unwrap().value["text"],
@@ -540,6 +879,31 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_match_beyond_old_scan_window() {
+        let (_dir, store) = store();
+        // The target is the oldest row, so it sits past 5,000 newer rows in
+        // the updated_at DESC order.
+        let target = store
+            .save("alex", &note("needle", "the buried reference"))
+            .unwrap();
+        execute(
+            &store,
+            "UPDATE memories SET updated_at = '2001-01-01T00:00:00Z' WHERE id = ?1",
+            &target.id,
+        );
+        insert_filler(&store, "alex", 5_100, "2024-06-01T00:00:00Z");
+
+        let filter = ListFilter {
+            query: Some("buried".to_string()),
+            limit: 10,
+            ..ListFilter::default()
+        };
+        let found = store.list("alex", &filter).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, target.id);
+    }
+
+    #[test]
     fn expires_memories() {
         let (_dir, store) = store();
         let mut input = note("temp", "soon gone");
@@ -553,20 +917,43 @@ mod tests {
             ..note("expired", "gone")
         };
         let record = store.save("alex", &expired).unwrap();
-        {
-            let conn = store.inner.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
-                params![record.id],
-            )
-            .unwrap();
-        }
+        execute(
+            &store,
+            "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+            &record.id,
+        );
         assert!(store.get("alex", &record.id).unwrap().is_none());
         assert!(!store
             .list("alex", &ListFilter::default())
             .unwrap()
             .iter()
             .any(|item| item.id == record.id));
+    }
+
+    #[test]
+    fn expired_rows_do_not_count_against_quota() {
+        let limits = Limits {
+            max_memories_per_agent: 2,
+            ..Limits::default()
+        };
+        let (_dir, store) = store_with_limits(limits);
+        let mut temp = note("temp-a", "a");
+        temp.ttl_seconds = Some(3600);
+        let a = store.save("alex", &temp).unwrap();
+        temp.key = "temp-b".to_string();
+        let b = store.save("alex", &temp).unwrap();
+        for id in [&a.id, &b.id] {
+            execute(
+                &store,
+                "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                id,
+            );
+        }
+
+        store.save("alex", &note("one", "1")).unwrap();
+        store.save("alex", &note("two", "2")).unwrap();
+        assert_eq!(store.count("alex").unwrap(), 2);
+        assert!(store.save("alex", &note("three", "3")).is_err());
     }
 
     #[test]
@@ -582,19 +969,207 @@ mod tests {
     }
 
     #[test]
-    fn ignores_tampered_rows() {
+    fn rejects_out_of_range_ttl() {
         let (_dir, store) = store();
-        let saved = store
-            .save("alex", &note("commit", "conventional commits"))
-            .unwrap();
+        for ttl in [0, -1, MAX_TTL_SECONDS + 1, i64::MAX] {
+            let mut input = note("ttl", "x");
+            input.ttl_seconds = Some(ttl);
+            let error = store.save("alex", &input).unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::Invalid(_))
+                ),
+                "ttl {ttl} should be StoreError::Invalid"
+            );
+        }
+        let mut input = note("ttl", "x");
+        input.ttl_seconds = Some(MAX_TTL_SECONDS);
+        assert!(store.save("alex", &input).is_ok());
+    }
+
+    #[test]
+    fn tampered_metadata_fails_authentication() {
+        let cases = [
+            "UPDATE memories SET key = 'forged' WHERE id = ?1",
+            "UPDATE memories SET kind = 'preference' WHERE id = ?1",
+            "UPDATE memories SET tags = '[\"forged\"]' WHERE id = ?1",
+            "UPDATE memories SET created_at = '2001-01-01T00:00:00Z' WHERE id = ?1",
+            "UPDATE memories SET expires_at = '2999-01-01T00:00:00Z' WHERE id = ?1",
+        ];
+        for sql in cases {
+            let (_dir, store) = store();
+            let mut input = note("commit", "conventional commits");
+            input.ttl_seconds = Some(3600);
+            let saved = store.save("alex", &input).unwrap();
+            execute(&store, sql, &saved.id);
+            assert!(
+                store.get("alex", &saved.id).is_err(),
+                "tampering should fail: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_with_skips_skips_and_counts_corrupt_rows() {
+        let (_dir, store) = store();
+        let good = store.save("alex", &note("good", "still readable")).unwrap();
+        let bad = store.save("alex", &note("bad", "will break")).unwrap();
         {
             let conn = store.inner.conn.lock().unwrap();
             conn.execute(
                 "UPDATE memories SET value_enc = 'coffer:v1:aes-256-gcm:AAAA:AAAA' WHERE id = ?1",
-                params![saved.id],
+                params![bad.id],
             )
             .unwrap();
         }
-        assert!(store.get("alex", &saved.id).is_err());
+
+        let (records, skipped) = store
+            .list_with_skips(
+                "alex",
+                &ListFilter {
+                    limit: 10,
+                    ..ListFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, good.id);
+        assert_eq!(
+            store
+                .list(
+                    "alex",
+                    &ListFilter {
+                        limit: 10,
+                        ..ListFilter::default()
+                    }
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        // get() still reports the corrupt row as an error.
+        assert!(store.get("alex", &bad.id).is_err());
+    }
+
+    fn legacy_rows(store: &MemoryStore) -> Vec<(String, String, i64)> {
+        let conn = store.inner.conn.lock().unwrap();
+        let mut statement = conn
+            .prepare("SELECT id, value_enc, schema_version FROM memories ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migrates_legacy_rows_once() {
+        let (_dir, store) = store();
+        let first = insert_legacy(&store, "alex", "commit", "legacy one");
+        let second = insert_legacy(&store, "alex", "editor", "legacy two");
+        assert_eq!(store.legacy_count().unwrap(), 2);
+        assert_eq!(
+            store.get("alex", &first).unwrap().unwrap().value["text"],
+            "legacy one"
+        );
+
+        assert_eq!(store.migrate_legacy().unwrap(), 2);
+        assert_eq!(store.legacy_count().unwrap(), 0);
+        assert_eq!(
+            store.get("alex", &second).unwrap().unwrap().value["text"],
+            "legacy two"
+        );
+        assert_eq!(store.migrate_legacy().unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_fails_closed_and_leaves_db_unchanged() {
+        let (_dir, store) = store();
+        insert_legacy(&store, "alex", "good", "fine");
+        let corrupt = insert_legacy(&store, "alex", "corrupt", "broken");
+        {
+            let conn = store.inner.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE memories SET value_enc = 'coffer:v1:aes-256-gcm:AAAA:AAAA' WHERE id = ?1",
+                params![corrupt],
+            )
+            .unwrap();
+        }
+        let before = legacy_rows(&store);
+
+        let error = store.migrate_legacy().unwrap_err();
+        assert!(format!("{error:#}").contains(&corrupt));
+        assert_eq!(legacy_rows(&store), before);
+        assert_eq!(store.legacy_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn opens_fixture_written_by_0_1_0() {
+        let fixture: PathBuf =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-0.1.0");
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("memory.db");
+        let key = dir.path().join("memory.key");
+        std::fs::copy(fixture.join("memory.db"), &db).unwrap();
+        std::fs::copy(fixture.join("memory.key"), &key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let expected: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture.join("expected.json")).unwrap())
+                .unwrap();
+        let memories = expected["memories"].as_array().unwrap();
+
+        let store = MemoryStore::open(&db, Cipher::load(&key).unwrap(), Limits::default()).unwrap();
+        assert_eq!(
+            store.legacy_count().unwrap(),
+            expected["legacy_count"].as_i64().unwrap()
+        );
+        for memory in memories {
+            let id = memory["id"].as_str().unwrap();
+            let agent = memory["agent"].as_str().unwrap();
+            let loaded = store.get(agent, id).unwrap().unwrap();
+            assert_eq!(loaded.key, memory["key"].as_str().unwrap());
+            assert_eq!(loaded.value, memory["value"]);
+        }
+
+        assert_eq!(store.migrate_legacy().unwrap(), memories.len());
+        assert_eq!(store.legacy_count().unwrap(), 0);
+        for memory in memories {
+            let id = memory["id"].as_str().unwrap();
+            let agent = memory["agent"].as_str().unwrap();
+            assert_eq!(
+                store.get(agent, id).unwrap().unwrap().value,
+                memory["value"]
+            );
+        }
+    }
+
+    #[test]
+    fn list_with_skips_handles_tampered_row_in_list() {
+        // A row whose metadata was edited must be skipped, not returned.
+        let (_dir, store) = store();
+        let saved = store.save("alex", &note("commit", "x")).unwrap();
+        execute(
+            &store,
+            "UPDATE memories SET kind = 'forged' WHERE id = ?1",
+            &saved.id,
+        );
+        let (records, skipped) = store
+            .list_with_skips(
+                "alex",
+                &ListFilter {
+                    limit: 10,
+                    ..ListFilter::default()
+                },
+            )
+            .unwrap();
+        assert!(records.is_empty());
+        assert_eq!(skipped, 1);
     }
 }

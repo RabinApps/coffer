@@ -438,3 +438,172 @@ async fn memory_mcp_stdio() {
         .unwrap();
     assert!(status.success());
 }
+
+/// Spawn `coffer-memory mcp` for agent alex with extra arguments.
+fn spawn_mcp(config_path: &Path, extra: &[&str]) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+        .arg("--config")
+        .arg(config_path)
+        .arg("mcp")
+        .arg("--agent")
+        .arg("alex")
+        .args(extra)
+        .env("RUST_LOG", "error")
+        .env_remove("COFFER_MEMORY_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mcp")
+}
+
+async fn read_response(
+    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) -> Option<Value> {
+    let line = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .expect("mcp response timeout")
+        .unwrap()?;
+    Some(serde_json::from_str(&line).unwrap())
+}
+
+fn write_token_file(dir: &Path, token: &str, mode: u32) -> PathBuf {
+    let path = dir.join("agent.token");
+    std::fs::write(&path, format!("{token}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_oversized_line_gets_error_and_session_survives() {
+    let dir = TempDir::new().unwrap();
+    let (config_path, _db, _audit) = write_config(dir.path(), free_port());
+    let token_path = write_token_file(dir.path(), TOKEN, 0o600);
+
+    let mut child = spawn_mcp(
+        &config_path,
+        &["--token-file", token_path.to_str().unwrap()],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // 300 KiB on one line, above the 256 KiB cap.
+    let mut input = vec![b'a'; 300 * 1024];
+    input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+    stdin.write_all(&input).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    let rejected = read_response(&mut stdout).await.unwrap();
+    assert_eq!(rejected["error"]["code"], -32600);
+    assert_eq!(rejected["id"], Value::Null);
+
+    let pong = read_response(&mut stdout).await.unwrap();
+    assert_eq!(pong["id"], 7);
+    assert_eq!(pong["result"], json!({}));
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("mcp exit timeout")
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reports_revoked_agent_on_next_call() {
+    let dir = TempDir::new().unwrap();
+    let (config_path, _db, _audit) = write_config(dir.path(), free_port());
+    let token_path = write_token_file(dir.path(), TOKEN, 0o600);
+
+    let mut child = spawn_mcp(
+        &config_path,
+        &["--token-file", token_path.to_str().unwrap()],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let call = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "memory_list", "arguments": { "namespace": "default" } }
+        })
+    );
+    stdin.write_all(call.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    let before = read_response(&mut stdout).await.unwrap();
+    assert_eq!(before["result"]["isError"], false);
+
+    // Rotate alex's token hash in the config file. Wait past coarse mtime
+    // granularity so the config store notices the change.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["agents"]["alex"]["token_hash"] = json!(hash_token("rotated-token"));
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    stdin.write_all(call.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    let after = read_response(&mut stdout).await.unwrap();
+    assert_eq!(after["error"]["code"], -32001, "{after}");
+
+    // The session closes after the revocation error.
+    assert!(read_response(&mut stdout).await.is_none());
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("mcp exit timeout")
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn serve_refuses_remote_listen_override_without_allow_remote() {
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let (config_path, _db, _audit) = write_config(dir.path(), port);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("serve")
+        .arg("--listen")
+        .arg(format!("0.0.0.0:{port}"))
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run serve");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("allow_remote"), "{stderr}");
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_refuses_group_or_world_readable_token_file() {
+    let dir = TempDir::new().unwrap();
+    let (config_path, _db, _audit) = write_config(dir.path(), free_port());
+    let token_path = write_token_file(dir.path(), TOKEN, 0o644);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("mcp")
+        .arg("--agent")
+        .arg("alex")
+        .arg("--token-file")
+        .arg(&token_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run mcp");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("chmod 600"), "{stderr}");
+}

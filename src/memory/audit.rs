@@ -1,93 +1,254 @@
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+const GENESIS: &str = "genesis";
+
 /// Hash-chained JSON-lines audit log.
 ///
-/// Each entry includes the previous entry's SHA-512 hash, so removing or
-/// reordering lines is detectable. SHA-512 retains 256 bits of security under
-/// Grover's algorithm, matching the post-quantum posture of the value cipher.
+/// Each entry includes the previous entry's SHA-512 hash, so removing,
+/// reordering, or editing lines is detectable. The current head hash is also
+/// written to a sidecar anchor file (`<audit_log>.head`) after every append.
+/// Truncating the log from the end is therefore detectable too, since the
+/// anchor still names the hash that was removed.
+///
+/// The log is fail-closed: an append that cannot be made durable returns an
+/// error, and the caller must not perform the action it was recording.
+/// Only one process may hold the log open for writing; a second open fails.
+///
 /// Entries contain names and keys, never values.
 #[derive(Clone)]
 pub struct AuditLog {
-    path: Option<Arc<PathBuf>>,
-    chain: Arc<Mutex<String>>,
+    writer: Arc<Mutex<Writer>>,
+}
+
+struct Writer {
+    anchor: PathBuf,
+    head: String,
+    file: File,
+}
+
+/// The result of checking a log's hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub entries: usize,
+    pub head: String,
 }
 
 impl AuditLog {
-    pub fn new(path: Option<PathBuf>) -> Self {
-        let chain = path
-            .as_deref()
-            .and_then(last_hash)
-            .unwrap_or_else(|| "genesis".to_string());
-        Self {
-            path: path.map(Arc::new),
-            chain: Arc::new(Mutex::new(chain)),
+    /// Open the log for appending. Verifies the existing chain against the
+    /// anchor, and refuses to open a log that is corrupt, truncated, or in use.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = lock_file(path)?;
+        let contents = read_contents(path)?;
+        let verified = verify_contents(&contents)
+            .with_context(|| format!("audit log {} failed verification", path.display()))?;
+
+        let anchor = anchor_path(path);
+        match read_anchor(&anchor)? {
+            Some(sealed) if sealed == verified.head => {}
+            Some(_) => bail!(
+                "audit log {} does not match its anchor {}: it was truncated or altered",
+                path.display(),
+                anchor.display()
+            ),
+            None if verified.entries == 0 => {}
+            None => bail!(
+                "audit anchor {} is missing; verify the log, then run `coffer-memory audit seal`",
+                anchor.display()
+            ),
         }
+
+        Ok(Self {
+            writer: Arc::new(Mutex::new(Writer {
+                anchor,
+                head: verified.head,
+                file,
+            })),
+        })
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.path.is_some()
-    }
-
-    pub async fn append(&self, event: Value) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let chain = self.chain.clone();
-        let result = tokio::task::spawn_blocking(move || write_event(&path, &chain, event)).await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "memory audit write failed"),
-            Err(error) => tracing::warn!(%error, "memory audit task failed"),
-        }
+    /// Append one event. Returns an error if the event is not durable; the
+    /// caller must then refuse the action being recorded.
+    pub async fn append(&self, event: Value) -> Result<()> {
+        let writer = self.writer.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| anyhow!("audit writer is poisoned"))?;
+            guard.write(event)
+        })
+        .await
+        .context("audit task did not complete")?
     }
 }
 
-fn write_event(path: &Path, chain: &Mutex<String>, mut event: Value) -> std::io::Result<()> {
-    event["ts"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+impl Writer {
+    fn write(&mut self, mut event: Value) -> Result<()> {
+        event["ts"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+        let canonical = serde_json::to_string(&event)?;
+        let hash = chain_hash(&self.head, &canonical);
 
-    let mut guard = chain.lock().expect("audit chain poisoned");
-    let prev = guard.clone();
-    let canonical = serde_json::to_string(&event).map_err(std::io::Error::other)?;
-    let hash = hex::encode(Sha512::digest(format!("{prev}\n{canonical}").as_bytes()));
+        event["prev"] = json!(self.head);
+        event["hash"] = json!(hash);
+        let mut line = serde_json::to_string(&event)?;
+        line.push('\n');
 
-    event["prev"] = json!(prev);
-    event["hash"] = json!(hash);
-    let line = serde_json::to_string(&event).map_err(std::io::Error::other)?;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        self.file.write_all(line.as_bytes())?;
+        self.file.sync_data()?;
+        write_anchor(&self.anchor, &hash)?;
+        self.head = hash;
+        Ok(())
     }
+}
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+/// Check the chain of an audit log file and its anchor, without writing.
+pub fn verify(path: &Path) -> Result<Verified> {
+    let contents = read_contents(path)?;
+    let verified = verify_contents(&contents)?;
+    match read_anchor(&anchor_path(path))? {
+        Some(sealed) if sealed == verified.head => Ok(verified),
+        Some(_) => bail!("log does not match its anchor: it was truncated or altered"),
+        None if verified.entries == 0 => Ok(verified),
+        None => bail!("anchor is missing"),
+    }
+}
+
+/// Write the anchor from the current head of a verified log. Used to bring a
+/// log written before anchors existed under anchor protection. Refuses to
+/// seal a log whose chain does not verify.
+pub fn seal(path: &Path) -> Result<Verified> {
+    let _file = lock_file(path)?;
+    let contents = read_contents(path)?;
+    let verified = verify_contents(&contents)?;
+    write_anchor(&anchor_path(path), &verified.head)?;
+    Ok(verified)
+}
+
+/// Walk every line, checking that each `prev` matches the running head and
+/// that each `hash` recomputes from the rest of the entry.
+pub fn verify_contents(contents: &str) -> Result<Verified> {
+    let mut head = GENESIS.to_string();
+    let mut entries = 0;
+    for (index, line) in contents.lines().enumerate() {
+        let number = index + 1;
+        if line.trim().is_empty() {
+            bail!("line {number} is blank");
+        }
+        let mut event: Value = serde_json::from_str(line)
+            .with_context(|| format!("line {number} is not valid JSON"))?;
+        let object = event
+            .as_object_mut()
+            .with_context(|| format!("line {number} is not an object"))?;
+        let prev = take_string(object, "prev", number)?;
+        let stored = take_string(object, "hash", number)?;
+
+        if prev != head {
+            bail!("line {number}: chain break, prev does not match the previous hash");
+        }
+        let canonical = serde_json::to_string(&event)?;
+        if chain_hash(&prev, &canonical) != stored {
+            bail!("line {number}: hash mismatch, entry was altered");
+        }
+        head = stored;
+        entries += 1;
+    }
+    Ok(Verified { entries, head })
+}
+
+fn take_string(
+    object: &mut serde_json::Map<String, Value>,
+    field: &str,
+    number: usize,
+) -> Result<String> {
+    object
+        .remove(field)
+        .and_then(|value| value.as_str().map(str::to_string))
+        .with_context(|| format!("line {number} has no {field} field"))
+}
+
+fn chain_hash(prev: &str, canonical: &str) -> String {
+    hex::encode(Sha512::digest(format!("{prev}\n{canonical}").as_bytes()))
+}
+
+fn anchor_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.head", path.display()))
+}
+
+fn read_contents(path: &Path) -> Result<String> {
+    let mut contents = String::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("open audit log {}", path.display()))?
+        .read_to_string(&mut contents)
+        .with_context(|| format!("read audit log {}", path.display()))?;
+    Ok(contents)
+}
+
+fn read_anchor(anchor: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(anchor) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read anchor {}", anchor.display())),
+    }
+}
+
+fn write_anchor(anchor: &Path, head: &str) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.tmp", anchor.display()));
+    let mut file = private_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(format!("{head}\n").as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, anchor)?;
+    Ok(())
+}
+
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    use std::io::Write;
-    let mut file = options.open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-
-    *guard = hash;
-    Ok(())
+    options
 }
 
-fn last_hash(path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    let last = contents
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())?;
-    let value: Value = serde_json::from_str(last).ok()?;
-    value.get("hash")?.as_str().map(str::to_string)
+/// Open the log read/write, create it if needed, and take an exclusive lock.
+fn lock_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = private_options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open audit log {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is valid for the lifetime of `file`, and
+        // flock has no memory-safety preconditions.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            bail!(
+                "audit log {} is in use by another coffer-memory process",
+                path.display()
+            );
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -95,18 +256,29 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    async fn append_n(audit: &AuditLog, count: usize) {
+        for index in 0..count {
+            audit
+                .append(json!({"event": "save", "index": index}))
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn chains_entries() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.log");
-        let audit = AuditLog::new(Some(path.clone()));
+        let audit = AuditLog::open(&path).unwrap();
 
         audit
             .append(json!({"event": "save", "agent": "alex", "key": "commit"}))
-            .await;
+            .await
+            .unwrap();
         audit
             .append(json!({"event": "get", "agent": "alex", "id": "x"}))
-            .await;
+            .await
+            .unwrap();
 
         let contents = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<Value> = contents
@@ -119,25 +291,101 @@ mod tests {
         assert!(!contents.contains("password"));
     }
 
-    #[test]
-    fn resumes_chain_from_last_line() {
+    #[tokio::test]
+    async fn resumes_chain_and_verifies() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.log");
         {
-            let audit = AuditLog::new(Some(path.clone()));
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime.block_on(audit.append(json!({"event": "first"})));
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 2).await;
         }
-        let audit = AuditLog::new(Some(path.clone()));
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(audit.append(json!({"event": "second"})));
+        {
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 1).await;
+        }
+        let verified = verify(&path).unwrap();
+        assert_eq!(verified.entries, 3);
+    }
 
-        let contents = std::fs::read_to_string(path).unwrap();
-        let lines: Vec<Value> = contents
+    #[tokio::test]
+    async fn detects_truncation_from_the_end() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        {
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 3).await;
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let kept: String = contents
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .take(2)
+            .map(|line| format!("{line}\n"))
             .collect();
-        assert_ne!(lines[1]["prev"], "genesis");
-        assert_eq!(lines[1]["prev"], lines[0]["hash"]);
+        std::fs::write(&path, kept).unwrap();
+
+        // The chain still verifies, but the anchor names the removed third entry.
+        assert!(verify(&path).is_err());
+        assert!(AuditLog::open(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn detects_edited_entry() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        {
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 2).await;
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let edited = contents.replacen("\"index\":0", "\"index\":9", 1);
+        std::fs::write(&path, edited).unwrap();
+
+        let error = verify(&path).unwrap_err().to_string();
+        assert!(error.contains("hash mismatch"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn corrupt_last_line_is_refused_not_reset_to_genesis() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        {
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 1).await;
+        }
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"event\":\"half").unwrap();
+        drop(file);
+
+        assert!(AuditLog::open(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_anchor_refuses_open_until_sealed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        {
+            let audit = AuditLog::open(&path).unwrap();
+            append_n(&audit, 2).await;
+        }
+        std::fs::remove_file(anchor_path(&path)).unwrap();
+        assert!(AuditLog::open(&path).is_err());
+
+        seal(&path).unwrap();
+        AuditLog::open(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_writer_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.log");
+        let _first = AuditLog::open(&path).unwrap();
+        let error = AuditLog::open(&path).err().expect("second open must fail");
+        assert!(error.to_string().contains("in use"), "{error}");
+    }
+
+    #[test]
+    fn blank_line_is_refused() {
+        let contents = "\n";
+        assert!(verify_contents(contents).is_err());
     }
 }

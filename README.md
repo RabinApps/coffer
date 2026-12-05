@@ -205,7 +205,7 @@ $EDITOR ~/.coffer/memory-config.json     # replace the token hash and paths
 `coffer-memory` exposes:
 
 - HTTP on `127.0.0.1:8301` (`/v1/memories`, `/v1/memories/{id}`, `/v1/health`);
-- MCP over stdio: `COFFER_MEMORY_TOKEN=... coffer-memory mcp --agent hermes`.
+- MCP over stdio: `coffer-memory mcp --agent hermes --token-file <path>` (or `COFFER_MEMORY_TOKEN=...`).
 
 Generate an agent token and store only its SHA-512/256 digest:
 
@@ -256,9 +256,9 @@ See [`config.example.json`](config.example.json). Key fields:
 | Field | Meaning |
 | --- | --- |
 | `listen`, `port` | Bind address (default `127.0.0.1:8300`). |
-| `openbao_addr` | OpenBao API base URL. |
+| `openbao_addr` | OpenBao API base URL. Must be `https` unless it is a loopback address. Redirects are not followed. |
 | `token_file` | File containing Coffer's read-only OpenBao token. |
-| `audit_log` | Optional JSON-lines audit path (created `0600`). |
+| `audit_log` | Required JSON-lines audit path (created `0600`). A request is refused if its audit event cannot be written. |
 | `agents.<name>.token_sha256` | SHA-256 of the agent's Coffer token. |
 | `secrets.<name>.path` | KV v2 path, must start with `secret/data/agents/`. |
 | `secrets.<name>.account` | Non-secret account label for memory. |
@@ -274,7 +274,7 @@ Memory configuration is separate; see
 | `listen`, `port` | Bind address (default `127.0.0.1:8301`). |
 | `db_path` | SQLite database path (created `0600`). |
 | `key_file` | 32-byte key file from `coffer-memory keygen`. |
-| `audit_log` | Optional SHA-512 hash-chained JSON-lines path. |
+| `audit_log` | Required SHA-512 hash-chained JSON-lines path. Carries an anchor; see `coffer-memory audit verify` and `seal`. |
 | `crypto.algorithm` | Must be `aes-256-gcm`. The suite is versioned in every ciphertext. |
 | `limits.max_value_bytes` | Maximum serialized value size (default 64 KiB). |
 | `limits.max_memories_per_agent` | Per-agent row cap (default 10,000). |
@@ -305,6 +305,9 @@ Memory configuration is separate; see
   headers.
 - The origin is fixed. A parameter cannot redirect the request.
 - Redirects are returned to the caller, not followed.
+- Response bodies are capped at 64 KiB and report `truncated: true` when cut.
+- If a template uses a KV field that the secret does not have, the action fails
+  with `missing_field`. It never runs with an empty value.
 
 ### `exec` action
 
@@ -318,6 +321,12 @@ Memory configuration is separate; see
 
 Prefer `http` or pass the secret on `stdin`. A secret in `argv` is visible to
 processes running as the same local user.
+
+- `command[0]` (the program) cannot contain placeholders.
+- The whole run, including the stdin write, is bounded by `timeout`. On timeout
+  the child is killed.
+- Each of stdout and stderr is capped at 64 KiB and reports `truncated: true`
+  when cut. Redaction runs before the cap, so a secret cannot leak as a prefix.
 
 ## API
 

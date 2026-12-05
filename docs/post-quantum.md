@@ -10,7 +10,7 @@ crypto-agile.
 | Layer | Primitive | Post-quantum status |
 | --- | --- | --- |
 | Memory values at rest | AES-256-GCM | Safe: 256-bit key, 128-bit effective security under Grover |
-| Value scoping | AES-GCM associated data | Safe: binds agent + namespace + key |
+| Value scoping | AES-GCM associated data | Safe: binds id, agent, namespace, key, kind, tags, created_at and expires_at |
 | Agent token storage | SHA-512/256 of a 256-bit token | Safe: 256-bit preimage margin classically, 128-bit under Grover |
 | Audit integrity | SHA-512 hash chain | Safe: 256-bit collision/preimage margin under Grover |
 | Key file | 32 random bytes, mode `0600` | Safe if the filesystem and backups are protected |
@@ -26,14 +26,16 @@ security. That is the standard, practical post-quantum baseline for data at
 rest.
 
 Every value is encrypted with a fresh 96-bit nonce and AES-256-GCM. The
-associated data is:
+associated data binds the row's identity and metadata: `id`, `agent`,
+`namespace`, `key`, `kind`, `tags`, `created_at`, and `expires_at`.
 
-```text
-<agent>\x1f<namespace>\x1f<key>
-```
+Moving a ciphertext to another row, agent, namespace, or key makes decryption
+fail. Editing any bound field, including a tag or an expiry time, makes
+decryption fail too. Rows that fail authentication are never returned.
 
-Moving a ciphertext to another agent, namespace, or key makes decryption fail.
-Rows that fail authentication are never returned.
+Earlier releases bound only agent, namespace, and key. Rows written in the
+legacy `v1` format are migrated by `coffer-memory migrate`, which re-encrypts
+each value under the full associated data. Run it once after upgrading.
 
 ## Crypto agility
 
