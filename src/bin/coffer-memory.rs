@@ -543,7 +543,19 @@ async fn main() -> Result<()> {
         } => {
             let token = resolve_token(token_file.as_deref().map(expand).as_deref(), token)?;
             if let Some(url) = upstream {
-                let upstream = memory::upstream::Upstream::new(&url, &token)?;
+                let access = match (
+                    std::env::var("COFFER_MEMORY_ACCESS_CLIENT_ID").ok(),
+                    std::env::var("COFFER_MEMORY_ACCESS_CLIENT_SECRET").ok(),
+                ) {
+                    (None, None) => None,
+                    (Some(id), Some(secret)) => {
+                        Some(memory::upstream::AccessToken::new(&id, &secret)?)
+                    }
+                    _ => anyhow::bail!(
+                        "set both COFFER_MEMORY_ACCESS_CLIENT_ID and COFFER_MEMORY_ACCESS_CLIENT_SECRET, or neither"
+                    ),
+                };
+                let upstream = memory::upstream::Upstream::with_access(&url, &token, access)?;
                 upstream.health().await?;
                 // The service picks the acting agent from the token, so `--agent`
                 // must name the token's owner or every call would run as that owner.

@@ -47,16 +47,45 @@ impl std::fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
+/// A Cloudflare Access service token. Sent as headers so a non-browser client
+/// can pass an Access policy that allows the service token.
+#[derive(Clone)]
+pub struct AccessToken {
+    client_id: String,
+    client_secret: String,
+}
+
+impl AccessToken {
+    /// Both values are required. A single value is refused, so a half-set
+    /// configuration cannot silently skip Access.
+    pub fn new(client_id: &str, client_secret: &str) -> Result<Self> {
+        if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+            bail!("Access service token needs both a client id and a client secret");
+        }
+        Ok(Self {
+            client_id: client_id.trim().to_string(),
+            client_secret: client_secret.trim().to_string(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Upstream {
     client: reqwest::Client,
     base: String,
     token: String,
+    access: Option<AccessToken>,
 }
 
 impl Upstream {
     /// Checks the address before any token is sent to it.
     pub fn new(base: &str, token: &str) -> Result<Self> {
+        Self::with_access(base, token, None)
+    }
+
+    /// As [`Upstream::new`], also sending Cloudflare Access service-token
+    /// headers with every request when `access` is given.
+    pub fn with_access(base: &str, token: &str, access: Option<AccessToken>) -> Result<Self> {
         let url = Url::parse(base).context("upstream is not a valid URL")?;
         // Url keeps the brackets around an IPv6 literal; is_loopback does not expect them.
         let host = url
@@ -85,6 +114,7 @@ impl Upstream {
             client,
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
+            access,
         })
     }
 
@@ -151,9 +181,15 @@ impl Upstream {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, UpstreamError> {
-        let response = request
+        let mut request = request
             .bearer_auth(&self.token)
-            .header(TRANSPORT_HEADER, TRANSPORT_VALUE)
+            .header(TRANSPORT_HEADER, TRANSPORT_VALUE);
+        if let Some(access) = &self.access {
+            request = request
+                .header("CF-Access-Client-Id", access.client_id.as_str())
+                .header("CF-Access-Client-Secret", access.client_secret.as_str());
+        }
+        let response = request
             .send()
             .await
             .map_err(|_| UpstreamError::Unavailable)?;

@@ -253,7 +253,10 @@ printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory
   MCP process then forwards every tool call to the running `serve` and never
   holds the key. The URL must be https, or http to loopback. For a remote agent,
   put `serve` behind a Cloudflare tunnel and point `--upstream` at the tunnel
-  hostname. `/v1/health` is unauthenticated, and the proxy sends no token to it.
+  hostname. To pass a Cloudflare Access policy, create a service token and set
+  `COFFER_MEMORY_ACCESS_CLIENT_ID` and `COFFER_MEMORY_ACCESS_CLIENT_SECRET` in the
+  MCP process's environment, both or neither. The proxy then sends them as
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret`. `/v1/health` is unauthenticated, and the proxy sends no token to it.
   `/v1/memories` and `/v1/memories/{id}` require an agent bearer token. The MCP
   process cannot present Cloudflare Access credentials, so Access must exempt
   every path it calls: `/v1/health`, `/v1/whoami`, `/v1/memories`, and
