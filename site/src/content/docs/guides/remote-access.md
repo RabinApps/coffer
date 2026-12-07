@@ -49,7 +49,7 @@ a file, so it never appears in argv:
 
 ```bash
 umask 077
-read -rs P && printf '%s' "$P" > ~/coffer-passphrase.tmp; unset P
+IFS= read -rs P && printf '%s' "$P" > ~/coffer-passphrase.tmp; unset P
 bao kv put secret/coffer/memory passphrase=@$HOME/coffer-passphrase.tmp
 rm -f ~/coffer-passphrase.tmp
 ```
@@ -192,14 +192,15 @@ The proxy needs the service-token pair in its environment. Set both or neither.
 A single value makes it refuse to start.
 
 ```bash
-export COFFER_MEMORY_ACCESS_CLIENT_ID=<client id>
-export COFFER_MEMORY_ACCESS_CLIENT_SECRET=<client secret>
+read -rs COFFER_MEMORY_ACCESS_CLIENT_ID && export COFFER_MEMORY_ACCESS_CLIENT_ID
+read -rs COFFER_MEMORY_ACCESS_CLIENT_SECRET && export COFFER_MEMORY_ACCESS_CLIENT_SECRET
 coffer-memory mcp --agent <agent-name> --token-file <path-to-agent-token> \
   --upstream https://memory.<your-domain>
 ```
 
-Or set `COFFER_MEMORY_UPSTREAM` and pass `--token-file` as usual. Keep the
-secret out of the config file and out of shell history.
+Both prompts echo nothing, so pasting the values leaves no secret in argv or
+shell history. Or set `COFFER_MEMORY_UPSTREAM` and pass `--token-file` as usual.
+Keep the secret out of the config file and out of shell history.
 
 At startup the proxy calls `/v1/health`, then `/v1/whoami`. It refuses to start
 if the agent token belongs to a different agent than `--agent`. It also sends
@@ -212,7 +213,8 @@ loopback. Redirects are not followed.
    browser asks for the email login. After sign-in, it returns `ok: true`.
 2. A request with only the service-token headers reaches the service:
    ```bash
-   curl -s -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>" \
+   curl -s -H "CF-Access-Client-Id: $COFFER_MEMORY_ACCESS_CLIENT_ID" \
+     -H "CF-Access-Client-Secret: $COFFER_MEMORY_ACCESS_CLIENT_SECRET" \
      https://memory.<your-domain>/v1/health
    ```
    A 302 or 403 instead means the Access policy does not allow the token.
