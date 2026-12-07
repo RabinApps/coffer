@@ -49,6 +49,13 @@ fn write_config(dir: &Path, name: &str, trusted_host: bool, key_file: Option<&Pa
     path
 }
 
+/// Rewrites `db_path` in a written config, for paths the helper does not use.
+fn set_db_path(config: &Path, db_path: &str) {
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    value["db_path"] = json!(db_path);
+    std::fs::write(config, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
 fn note(key: &str, text: &str) -> SaveInput {
     SaveInput {
         namespace: "default".to_string(),
@@ -199,6 +206,22 @@ fn key_file_database_refuses_passphrase_without_rekey() {
     let error = memory::build_with_passphrase(&untrusted, Some(PASSPHRASE))
         .refusal("a key-file database must not be opened with a new passphrase");
     assert!(format!("{error:#}").contains("rekey"), "{error:#}");
+}
+
+#[test]
+fn in_memory_database_with_key_file_is_refused_at_startup() {
+    // A `:memory:` database is empty on every new connection, so the
+    // key-source claim cannot outlive the call that writes it. Refusing at
+    // startup beats starting and failing every save as a key change.
+    let dir = TempDir::new().unwrap();
+    let key = dir.path().join("memory.key");
+    Cipher::generate_key_file(&key, false).unwrap();
+    let config = write_config(dir.path(), "config.json", true, Some(&key));
+    set_db_path(&config, ":memory:");
+
+    let error =
+        memory::build(&config).refusal("an in-memory database must not open under a key file");
+    assert!(format!("{error:#}").contains(":memory:"), "{error:#}");
 }
 
 #[test]

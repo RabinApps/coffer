@@ -338,7 +338,7 @@ pub async fn list(
     let page = state
         .store
         .search(&agent_name, &filter)
-        .map_err(|error| internal("memory list failed", &error))?;
+        .map_err(|error| status_for_store_error(&error))?;
     let truncated = page.truncated;
     let memories = page.records;
 

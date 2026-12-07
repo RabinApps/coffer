@@ -291,6 +291,54 @@ async fn memory_http_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_page_over_three_mib_is_rejected_as_a_client_error() {
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let (config_path, _db_path, _audit_path) = write_config(dir.path(), port);
+    let _server = start_server(&config_path, port).await;
+
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // 60 records of 60 KiB assemble into a page above the 3 MiB cap.
+    let text = "x".repeat(60 * 1024);
+    for index in 0..60 {
+        let (status, body) = save(
+            &client,
+            &base,
+            TOKEN,
+            json!({
+                "kind": "note",
+                "key": format!("bulk-{index}"),
+                "value": { "text": text }
+            }),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    }
+
+    // The page cap is the caller's problem, so it is a 400 with a safe
+    // message, not an internal failure.
+    let response = client
+        .get(format!("{base}/v1/memories"))
+        .bearer_auth(TOKEN)
+        .query(&[("namespace", "default"), ("limit", "500")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "bad_request");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("3 MiB"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_mcp_stdio() {
     let dir = TempDir::new().unwrap();
     let port = free_port();

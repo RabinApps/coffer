@@ -44,11 +44,15 @@ Follow these steps in order when upgrading from 0.3.0.
    read.
 5. Coffer: remove `token_file` from the Coffer config. Startup refuses it when
    `trusted_host` is false, before `--openbao-token-stdin` is read.
-6. Set `"trusted_host"` to `false` (or remove it) in both configs, and set
+6. Coffer: for each `exec` action that must keep running, set
+   `"allow_on_untrusted_host": true` on that action; delete the ones you no
+   longer need. Startup refuses every remaining `exec` action once
+   `trusted_host` is false.
+7. Set `"trusted_host"` to `false` (or remove it) in both configs, and set
    `openbao_addr` to an `https` address. Start the memory service with either
    `--passphrase-stdin` (typed) or, for an unattended start, `passphrase_openbao`
    in its config with `--openbao-token-stdin`.
-7. Restart both services and confirm the `host trust posture` log line.
+8. Restart both services and confirm the `host trust posture` log line.
 
 ### Added
 

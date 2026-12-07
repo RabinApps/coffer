@@ -78,6 +78,16 @@ fn open_cipher(
     passphrase: Option<&str>,
 ) -> Result<(crypto::Cipher, store::KeyEpoch)> {
     if let Some(key_file) = &config.key_file {
+        // An in-memory database is a new, empty database on every connection,
+        // so the key-source claim written at startup would not exist in the
+        // store's own connection and every write would be refused as a key
+        // change. Refuse the combination before any claim is attempted.
+        if config.db_path.as_os_str() == ":memory:" {
+            bail!(
+                "db_path \":memory:\" cannot keep key-source metadata; use a file path \
+                 and point key_file at the key"
+            );
+        }
         if store::meta_get(&config.db_path, store::META_KDF_SALT)?.is_some() {
             bail!(
                 "the database is passphrase-protected; remove key_file from the config and \
