@@ -124,8 +124,10 @@ enum Command {
     Migrate,
     /// Move a key-file database to passphrase protection. Needs the current
     /// key_file in the config, so run it once on the trusted host with
-    /// trusted_host set to true and --passphrase-stdin. Afterwards, delete the
-    /// key file and any backups of it.
+    /// trusted_host set to true and --passphrase-stdin. Afterwards, remove
+    /// key_file from the config and keep the old key off-host for as long as a
+    /// database backup taken before the rekey exists: this command reseals only
+    /// the configured database, not its backups.
     Rekey {
         /// Required. Confirms the passphrase is the new key source.
         #[arg(long)]
@@ -328,7 +330,7 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "resealed": resealed,
-                    "next": "remove key_file from the config and delete the key file and its backups",
+                    "next": "remove key_file from the config and keep the old key file, mode 600, off-host for as long as a pre-rekey database backup exists; this rekey does not re-seal backups",
                 }))?
             );
             Ok(())

@@ -268,7 +268,12 @@ impl MemoryConfig {
 pub fn validate_openbao_source(source: &PassphraseOpenBao, trusted_host: bool) -> Result<()> {
     let url =
         url::Url::parse(&source.addr).context("passphrase_openbao.addr is not a valid URL")?;
-    let host = url.host_str().unwrap_or_default();
+    // Url keeps the brackets around an IPv6 literal; is_loopback does not expect them.
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let plain_loopback = trusted_host && url.scheme() == "http" && is_loopback(host);
     if url.scheme() != "https" && !plain_loopback {
         bail!(
@@ -428,6 +433,7 @@ mod tests {
         let path = "secret/data/coffer/memory";
         assert!(validate_openbao_source(&source("https://bao.example.com", path), false).is_ok());
         assert!(validate_openbao_source(&source("http://127.0.0.1:8200", path), true).is_ok());
+        assert!(validate_openbao_source(&source("http://[::1]:8200", path), true).is_ok());
         assert!(validate_openbao_source(&source("http://127.0.0.1:8200", path), false).is_err());
         assert!(validate_openbao_source(&source("http://bao.internal", path), true).is_err());
         assert!(validate_openbao_source(&source("not a url", path), true).is_err());

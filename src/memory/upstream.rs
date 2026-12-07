@@ -118,12 +118,12 @@ impl Upstream {
         })
     }
 
-    /// Confirms the service answers. Health needs no token, so this does not
-    /// touch the audit log.
+    /// Confirms the service answers. Health needs no agent token, so this does
+    /// not touch the audit log. It still carries the Access service-token
+    /// headers, because an Access policy can cover every route.
     pub async fn health(&self) -> Result<()> {
-        let response = self
-            .client
-            .get(format!("{}/v1/health", self.base))
+        let request = self.with_access_headers(self.client.get(format!("{}/v1/health", self.base)));
+        let response = request
             .send()
             .await
             .with_context(|| format!("cannot reach the memory service at {}", self.base))?;
@@ -180,15 +180,24 @@ impl Upstream {
         format!("{}/v1/memories/{encoded}", self.base)
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, UpstreamError> {
-        let mut request = request
-            .bearer_auth(&self.token)
-            .header(TRANSPORT_HEADER, TRANSPORT_VALUE);
-        if let Some(access) = &self.access {
-            request = request
+    /// Applies the Cloudflare Access service-token headers, when configured.
+    /// Health and every proxied call go through this, so an Access policy that
+    /// protects all routes cannot tell them apart.
+    fn with_access_headers(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.access {
+            Some(access) => request
                 .header("CF-Access-Client-Id", access.client_id.as_str())
-                .header("CF-Access-Client-Secret", access.client_secret.as_str());
+                .header("CF-Access-Client-Secret", access.client_secret.as_str()),
+            None => request,
         }
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, UpstreamError> {
+        let request = self.with_access_headers(
+            request
+                .bearer_auth(&self.token)
+                .header(TRANSPORT_HEADER, TRANSPORT_VALUE),
+        );
         let response = request
             .send()
             .await

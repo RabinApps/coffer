@@ -260,13 +260,14 @@ See [`docs/remote-access.md`](docs/remote-access.md) for the setup and revocatio
   hostname. To pass a Cloudflare Access policy, create a service token and set
   `COFFER_MEMORY_ACCESS_CLIENT_ID` and `COFFER_MEMORY_ACCESS_CLIENT_SECRET` in the
   MCP process's environment, both or neither. The proxy then sends them as
-  `CF-Access-Client-Id` and `CF-Access-Client-Secret`. `/v1/health` is unauthenticated, and the proxy sends no token to it.
-  `/v1/memories` and `/v1/memories/{id}` require an agent bearer token. The MCP
-  process cannot present Cloudflare Access credentials, so Access must exempt
-  every path it calls: `/v1/health`, `/v1/whoami`, `/v1/memories`, and
-  `/v1/memories/{id}` (the id path is a prefix match). `/v1/whoami` still requires
-  the agent bearer token. The bearer token is then the only gate on the
-  memory routes, so apply rate limiting at the edge. The tunnel's TLS ends at
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request,
+  including the startup `/v1/health` and `/v1/whoami` checks, so Access can
+  guard every route without a path bypass. `/v1/health` is unauthenticated,
+  and the proxy sends no agent token to it. `/v1/whoami`, `/v1/memories` and
+  `/v1/memories/{id}` require an agent bearer token. If you cannot use a service
+  token, exempting the API paths is the remaining option; the bearer token is
+  then the only gate on those routes, so apply rate limiting at the edge. The
+  tunnel's TLS ends at
   Cloudflare, so the post-quantum hybrid group covers only the edge's leg, not
   the whole path. This tunnel setup has not been tested end to end.
   The full setup, with the Access policies, is in [`docs/remote-access.md`](docs/remote-access.md).
