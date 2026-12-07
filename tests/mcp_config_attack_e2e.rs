@@ -574,7 +574,18 @@ async fn mcp_malformed_jsonrpc_never_kills_the_session() {
         ("lone 0xff line", b"\xff\n".to_vec(), Want::AnyError),
     ];
     for (label, bytes, want) in &cases {
+        let started = Instant::now();
         s.probe(label, bytes, *want).await;
+        // The deadline above is a correctness bound; these shapes are the
+        // expensive parses, so their latency is asserted separately. A
+        // quadratic parser would miss this even with a 30-second deadline.
+        if label.starts_with("deep nested") {
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "{label} took {elapsed:?}, more than 10s"
+            );
+        }
     }
 
     // Duplicate ids: each request gets its own response with that id.
@@ -654,9 +665,17 @@ async fn mcp_ten_megabyte_line_is_rejected_and_session_survives() {
     line.resize(line.len() + 10 * 1024 * 1024, b'a');
     line.extend_from_slice(b"\"}}\n");
 
+    let started = Instant::now();
     let extras = s.probe_raw("10 MiB line", &line).await;
+    let elapsed = started.elapsed();
     check_extras("10 MiB line", &extras, Want::Error(-32600));
     assert_eq!(extras[0]["id"], Value::Null);
+    // The 30-second deadline allows for scheduling; this bound is what would
+    // fail if reading or rejecting a large line became slow.
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "10 MiB line took {elapsed:?}, more than 10s"
+    );
 
     let (ok, stderr) = s.finish().await;
     assert!(ok, "session died after a 10 MiB line");

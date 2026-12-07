@@ -56,10 +56,10 @@ async fn parallel_memory_writes_keep_audit_chain_intact() {
     ));
 
     // Every append runs two fsyncs under one process-wide lock, so the 200
-    // writes complete in order at disk speed. A busy CI disk can stall that
-    // well past 30 seconds; the deadline only exists so a real hang fails.
+    // writes complete in order at disk speed. 60 seconds is twice the observed
+    // slow-disk time and still fails a real hang within a minute.
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap();
     // Cap requests in flight so the connect burst fits the kernel accept queue.

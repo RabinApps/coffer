@@ -12,7 +12,7 @@ use axum::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path as FsPath, PathBuf};
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -135,7 +135,7 @@ fn write_config(
     let pid_file = paths.pid_file.display().to_string();
     let marker = paths.marker.display().to_string();
 
-    let config = json!({
+    let mut config = json!({
         "listen": "127.0.0.1",
         "port": port,
         "openbao_addr": base,
@@ -253,6 +253,25 @@ fn write_config(
         }
     });
 
+    // Only this attempt's config knows the owner token, so a health probe can
+    // prove which broker answered on the port. The action has no side effect
+    // and does not touch the secret value, so it leaves the audit log alone.
+    config["agents"][format!("owner-{port}").as_str()] = json!({
+        "token_sha256": hash_token(&format!("owner-token-{port}")),
+        "secrets": {
+            "probe": {
+                "path": "secret/data/agents/test/example",
+                "actions": {
+                    "print": {
+                        "type": "exec",
+                        "command": ["/usr/bin/true"],
+                        "timeout": 5
+                    }
+                }
+            }
+        }
+    });
+
     let config_path = dir.join("config.json");
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     (config_path, paths)
@@ -270,24 +289,41 @@ impl Drop for Broker {
     }
 }
 
+/// Only this attempt's config knows the owner token, so another broker rejects
+/// the probe as unauthenticated and an unrelated server answers 404 or worse.
+/// The test's own broker answers 200, or 500 when its audit write is meant to
+/// fail. Anything else is not proof of ownership.
+async fn owns_port(client: &reqwest::Client, base: &str, port: u16) -> bool {
+    let response = client
+        .post(format!("{base}/v1/use"))
+        .bearer_auth(format!("owner-token-{port}"))
+        .json(&json!({ "secret": "probe", "action": "print" }))
+        .send()
+        .await;
+    matches!(response, Ok(response) if matches!(response.status().as_u16(), 200 | 500))
+}
+
 /// Starts a broker on a free port. `free_port` only reserves the port while its
 /// listener is open, so another test or another process on the machine can take
 /// it before the broker binds. A bind failure makes the child exit; that, or a
-/// health probe that never answers, retries on a fresh port instead of polling
-/// a port this broker does not own.
+/// broker that cannot prove it owns the port, retries on a fresh port and keeps
+/// each attempt's stderr for the final panic.
 #[allow(clippy::zombie_processes)]
 async fn start_broker(dir: &FsPath, mock: std::net::SocketAddr, audit: &FsPath) -> (Paths, Broker) {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
+    let mut attempts = Vec::new();
     for _ in 0..10 {
         let port = free_port();
         let (config_path, paths) = write_config(dir, mock, port, audit);
+        let stderr_path = dir.join(format!("broker-{port}.stderr"));
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer"))
             .arg("--config")
             .arg(&config_path)
             .env("RUST_LOG", "error")
+            .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
             .spawn()
             .expect("spawn coffer");
 
@@ -306,12 +342,8 @@ async fn start_broker(dir: &FsPath, mock: std::net::SocketAddr, audit: &FsPath) 
                 .await
                 .map(|response| response.status().is_success())
                 .unwrap_or(false);
-            if healthy {
-                // Another broker could already own the port and answer while
-                // this child is still failing to bind, so give the child a
-                // moment to exit before trusting the probe.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                owned = child.try_wait().ok().flatten().is_none();
+            if healthy && owns_port(&client, &base, port).await {
+                owned = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -321,8 +353,19 @@ async fn start_broker(dir: &FsPath, mock: std::net::SocketAddr, audit: &FsPath) 
         }
         let _ = child.kill();
         let _ = child.wait();
+        let output = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let last = output
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("no output")
+            .to_string();
+        attempts.push(format!("port {port}: {last}"));
     }
-    panic!("coffer did not become healthy on any port");
+    panic!(
+        "coffer did not become healthy on any port: {}",
+        attempts.join(" | ")
+    );
 }
 
 async fn use_action(
