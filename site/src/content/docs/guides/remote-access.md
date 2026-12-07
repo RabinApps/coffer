@@ -28,16 +28,99 @@ TLS, and the tunnel forwards plain HTTP to loopback. The post-quantum hybrid TLS
 in `docs/post-quantum.md` covers only the leg from the agent to the edge, not
 the tunnel's last hop.
 
-## 1. Host: memory service on a passphrase
+## 1. Host: memory service, passphrase from OpenBao
 
-Use a passphrase, not a key file, on an untrusted host. See the migration steps
-in the CHANGELOG if you are moving an older key-file install.
+The memory passphrase is not stored on this host. It lives in OpenBao, in one
+KV field, and `serve` fetches it once at startup. The host keeps only a
+narrow OpenBao token that can read that one path. This is the recommended
+setup on an untrusted host.
 
-Start the service with the passphrase on stdin. The command prompts for the
-passphrase, so it never appears in argv or shell history:
+What this protects, and what it does not, is set out under Limits below. Read
+it before you start.
+
+### 1a. OpenBao: store the passphrase and a read-only token
+
+Run these from an admin shell on your OpenBao server or a machine with an
+admin token. They are not run on the memory host.
+
+The passphrase is the one you already use for the database. OpenBao cannot
+show it back to you, so keep your own copy somewhere safe too. Write it through
+a file, so it never appears in argv:
 
 ```bash
-read -rs PASS && printf '%s\n' "$PASS" | coffer-memory --config ~/.coffer/memory-config.json --passphrase-stdin serve; unset PASS
+umask 077
+read -rs P && printf '%s' "$P" > ~/coffer-passphrase.tmp; unset P
+bao kv put secret/coffer/memory passphrase=@$HOME/coffer-passphrase.tmp
+rm -f ~/coffer-passphrase.tmp
+```
+
+Create a policy that reads that one path and nothing else:
+
+```hcl
+# coffer-memory-read.hcl
+path "secret/data/coffer/memory" {
+  capabilities = ["read"]
+}
+```
+
+```bash
+bao policy write coffer-memory-read coffer-memory-read.hcl
+```
+
+Create a token for the memory host. Keep it short-lived and orphaned, so
+revoking a parent does not change it, and give it only this policy:
+
+```bash
+bao token create -policy=coffer-memory-read -no-default-policy -orphan \
+  -ttl=720h -display-name=coffer-memory-host -format=json
+```
+
+Copy the `token` value into the host keychain (step 1b). Note its `accessor`
+too: the accessor is how you revoke this token later without holding the token
+itself.
+
+### 1b. Host: config and keychain
+
+In `~/.coffer/memory-config.json`, set `trusted_host` to `false`, remove any
+`key_file`, and name the OpenBao source:
+
+```json
+{
+  "trusted_host": false,
+  "passphrase_openbao": {
+    "addr": "https://bao.example.com:8200",
+    "path": "secret/data/coffer/memory",
+    "field": "passphrase"
+  }
+}
+```
+
+`addr` must be https on an untrusted host. `key_file` is refused alongside
+`passphrase_openbao`.
+
+Add the OpenBao token to the login keychain, from a terminal. The command
+prompts for it, so it never reaches argv or history:
+
+```bash
+security add-generic-password -s coffer-memory-openbao -a coffer-memory -w
+```
+
+### 1c. Start the service
+
+Run the wrapper. It reads the token from the keychain and passes it to
+`serve` on stdin:
+
+```bash
+~/Projects/coffer/scripts/coffer-memory-serve.sh
+```
+
+The service logs `memory passphrase fetched from OpenBao` and then serves. If
+you see `HTTP 403`, the token is wrong, expired, revoked, or lacks the policy.
+
+To start it by hand instead, with the token typed at the prompt:
+
+```bash
+read -rs T && printf '%s\n' "$T" | coffer-memory --config ~/.coffer/memory-config.json --openbao-token-stdin serve; unset T
 ```
 
 Confirm it is up:
@@ -50,29 +133,29 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8301/v1/whoami   # exp
 `/v1/whoami` returning 401 without a token shows that the route exists and
 requires an agent token. A 404 means the service is an older build.
 
-**Keep the service running.** A service started in a terminal stops when the
-terminal closes. Two options:
+### 1d. Keep it running
 
-- **Terminal.** Keep the command above running in a terminal you leave open.
-  The passphrase is typed each time, and it is held only by the running process.
-- **launchd with the login keychain.** `scripts/coffer-memory-serve.sh` reads the
-  passphrase from the keychain and starts `serve`. A launch agent can then run
-  it at login and restart it on failure. This is convenient, with a real cost:
-  the passphrase is then stored on this host, and any process running as your
-  user can read it once the keychain is unlocked. The database is protected at
-  rest by the passphrase, so a host compromise that reads the keychain also
-  unlocks the memories. This is the trade-off the untrusted-host design
-  avoids. Use it only if you accept that.
+A service started in a terminal stops when the terminal closes. For a launch
+agent, point `ProgramArguments` at `scripts/coffer-memory-serve.sh`. The plist
+then holds no secret: the token stays in the keychain, and the passphrase stays
+in OpenBao. Load the agent with `launchctl bootstrap`.
 
-To use the keychain option, add the passphrase once in a terminal:
+### 1e. Revoke
+
+Revoke the host's OpenBao token by accessor, from an admin shell:
 
 ```bash
-security add-generic-password -s coffer-memory -a coffer-memory -w
+bao token revoke -accessor <accessor>
 ```
 
-The command prompts for the passphrase. Then point the launch agent's
-`ProgramArguments` at `scripts/coffer-memory-serve.sh`, and load it. Keep the
-plist free of the passphrase.
+Revoking the token stops the host fetching the passphrase again, so the next
+restart of `serve` fails. A running process keeps the key it already holds
+until it stops, so stop it on the host too, to cut access at once.
+
+If the passphrase itself may have been read, revoking the token is not enough.
+Anyone who read it can open a copy of the database. Coffer has no command yet
+to change the passphrase of a passphrase database, so treat the stored
+memories as exposed until that exists. See Limits.
 
 ## 2. Host: tunnel to the service
 
@@ -145,5 +228,17 @@ loopback. Redirects are not followed.
   Cloudflare if the hostname is public.
 - A compromised host still exposes what is in memory while `serve` runs. The
   passphrase keeps the database unreadable at rest, not in use.
+- The host can fetch the passphrase at any time while it holds a valid OpenBao
+  token. Option A removes the passphrase from the host's disk and keychain, and
+  makes every fetch an OpenBao audit event, but a host that is compromised
+  while the token is valid can still get the passphrase. Revoke the token
+  promptly when you suspect it, and watch OpenBao's audit log for reads of the
+  path from other places.
+- Revocation does not undo a read that already happened. There is no
+  passphrase-change command yet, so a passphrase that was read must be treated
+  as lost. Keep the database's exposure in mind before you rely on it again.
+- The OpenBao commands above were not run against a live server while this
+  page was written. Check them against your OpenBao version before you rely on
+  them.
 - The tunnel's TLS ends at Cloudflare. Traffic from the edge to the host is
   plain HTTP over the tunnel.

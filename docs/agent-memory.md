@@ -79,7 +79,8 @@ CREATE UNIQUE INDEX memories_scope ON memories (agent_id, namespace, key);
 ```
 
 The encryption key is derived from a passphrase given at startup (an
-untrusted host keeps no key file), or, on a trusted host, lives in a separate
+untrusted host keeps no key file; the passphrase is typed, or fetched from
+OpenBao with `passphrase_openbao`), or, on a trusted host, lives in a separate
 `0600` key file made by `coffer-memory keygen`. Agent tokens are stored only as SHA-512/256 digests.
 The audit log is a SHA-512 hash chain with an anchor (see
 [Operating coffer-memory](#operating-coffer-memory) below). See

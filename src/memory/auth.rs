@@ -89,6 +89,7 @@ mod tests {
             )]),
             allow_remote: false,
             trusted_host: true,
+            passphrase_openbao: None,
             tls: None,
         }
     }

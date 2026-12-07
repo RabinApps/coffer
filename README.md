@@ -245,6 +245,10 @@ read -rs PASS                 # type the passphrase (12+ characters); nothing is
 printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory-config.json --passphrase-stdin serve
 ```
 
+To run unattended, store the passphrase in OpenBao and set `passphrase_openbao`
+in the config. `serve` then fetches it at startup with `--openbao-token-stdin`.
+See [`docs/remote-access.md`](docs/remote-access.md) for the setup and revocation.
+
 `coffer-memory` exposes:
 
 - HTTP on `127.0.0.1:8301` (`/v1/memories`, `/v1/memories/{id}`, `/v1/health`);
@@ -336,6 +340,7 @@ Memory configuration is separate; see
 | `trusted_host` | Default `false`. `true` allows `key_file`. |
 | `db_path` | SQLite database path (created `0600`). |
 | `key_file` | Trusted hosts only. 32-byte key file from `coffer-memory keygen`. Otherwise the key comes from a passphrase on stdin (`--passphrase-stdin`). |
+| `passphrase_openbao` | Optional. `{addr, path, field}` names a KV v2 field that holds the passphrase, read at startup with `--openbao-token-stdin`. Refused with `key_file`. `addr` must be https unless `trusted_host` is true and it is loopback. |
 | `audit_log` | Required SHA-512 hash-chained JSON-lines path. Carries an anchor; see `coffer-memory audit verify` and `seal`. |
 | `crypto.algorithm` | Must be `aes-256-gcm`. The suite is versioned in every ciphertext. |
 | `limits.max_value_bytes` | Maximum serialized value size (default 64 KiB). |

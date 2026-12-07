@@ -103,7 +103,7 @@ fn open_cipher(
     }
     let passphrase = passphrase.context(
         "no encryption key: this host is untrusted, so the key comes from a passphrase; \
-         start with --passphrase-stdin",
+         start with --passphrase-stdin, or set passphrase_openbao and --openbao-token-stdin",
     )?;
     let db = &config.db_path;
     if db.as_os_str() == ":memory:" {

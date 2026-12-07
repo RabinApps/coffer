@@ -126,6 +126,10 @@ read -rs PASS                       # nothing is echoed
 printf '%s\n' "$PASS" | coffer-memory --config ~/.coffer/memory-config.json --passphrase-stdin check
 ```
 
+For an unattended start, the passphrase can instead be an OpenBao field named by
+`passphrase_openbao`, fetched with `--openbao-token-stdin`. See
+[remote access](remote-access.md#1-host-memory-service-passphrase-from-openbao).
+
 A trusted host can still use a key file: set `trusted_host: true` and
 `key_file`, then run `coffer-memory keygen --out ~/.coffer/memory.key`. To move
 such a database to a passphrase, stop every `coffer-memory serve` and other

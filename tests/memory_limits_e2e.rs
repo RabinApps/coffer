@@ -54,6 +54,7 @@ fn config_caps_are_enforced() {
         agents: Default::default(),
         allow_remote: false,
         trusted_host: true,
+        passphrase_openbao: None,
         tls: None,
     };
     config.validate().unwrap();

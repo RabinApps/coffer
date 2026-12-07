@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   comes from a passphrase on stdin (`--passphrase-stdin`), derived with
   Argon2id. Existing key-file databases move with
   `coffer-memory rekey --to-passphrase`.
+- Coffer Memory: `passphrase_openbao` fetches the passphrase from an OpenBao KV
+  field at startup, with the token on stdin (`--openbao-token-stdin`). It is
+  refused with `key_file`.
 - `coffer-memory mcp` cannot read a passphrase, because stdin carries the MCP
   protocol. On an untrusted host, run MCP with `--upstream` (see Added).
 
@@ -41,9 +44,10 @@ Follow these steps in order when upgrading from 0.3.0.
    read.
 5. Coffer: remove `token_file` from the Coffer config. Startup refuses it when
    `trusted_host` is false, before `--openbao-token-stdin` is read.
-6. Set `"trusted_host"` to `false` (or remove it) in both configs. Use
-   `--openbao-token-stdin` and `--passphrase-stdin` at startup, and set
-   `openbao_addr` to an `https` address.
+6. Set `"trusted_host"` to `false` (or remove it) in both configs, and set
+   `openbao_addr` to an `https` address. Start the memory service with either
+   `--passphrase-stdin` (typed) or, for an unattended start, `passphrase_openbao`
+   in its config with `--openbao-token-stdin`.
 7. Restart both services and confirm the `host trust posture` log line.
 
 ### Added

@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use coffer::memory::{
     self, config::is_loopback, crypto::Cipher, mcp::McpServer, server::MemoryState,
 };
+use coffer::openbao::{OpenBaoClient, TokenSource};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -59,6 +60,13 @@ struct Args {
     /// Not supported by `mcp`, whose protocol uses stdin.
     #[arg(long, global = true)]
     passphrase_stdin: bool,
+
+    /// Read an OpenBao token from stdin and use it once, at startup, to fetch
+    /// the passphrase named by `passphrase_openbao` in the config. The token
+    /// stays in memory and is never written to disk. Applies to serve, check,
+    /// migrate, export and import. Not supported with --passphrase-stdin.
+    #[arg(long, global = true)]
+    openbao_token_stdin: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -221,8 +229,24 @@ async fn main() -> Result<()> {
              on an untrusted host, use --upstream to forward calls to a running serve"
         );
     }
+    let needs_store = match args.command.as_ref() {
+        None => true,
+        Some(command) => opens_store(command),
+    };
+    if args.openbao_token_stdin && !needs_store {
+        anyhow::bail!(
+            "--openbao-token-stdin only applies to serve, check, migrate, export and import"
+        );
+    }
+    if args.openbao_token_stdin && args.passphrase_stdin {
+        anyhow::bail!(
+            "--openbao-token-stdin and --passphrase-stdin both read stdin; use one passphrase source"
+        );
+    }
     let passphrase = if args.passphrase_stdin {
         Some(read_passphrase()?)
+    } else if needs_store {
+        fetch_startup_passphrase(&config_path, args.openbao_token_stdin).await?
     } else {
         None
     };
@@ -643,18 +667,83 @@ fn read_token_file(path: &std::path::Path) -> Result<String> {
     Ok(token)
 }
 
+/// Commands that open the memory store, and so need the passphrase.
+fn opens_store(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Serve { .. }
+            | Command::Check
+            | Command::Migrate
+            | Command::Export { .. }
+            | Command::Import { .. }
+    )
+}
+
 /// Reads the passphrase from stdin, without its line ending. It is held in a
 /// zeroizing buffer and checked for length before any key is derived.
 fn read_passphrase() -> Result<Zeroizing<String>> {
+    read_stdin_secret("passphrase")
+}
+
+/// Reads one secret from stdin, without its line ending, into a zeroizing buffer.
+fn read_stdin_secret(what: &str) -> Result<Zeroizing<String>> {
     let mut raw = Zeroizing::new(String::new());
     std::io::stdin()
         .read_to_string(&mut raw)
-        .context("read passphrase from stdin")?;
-    let passphrase = Zeroizing::new(raw.trim_end_matches(['\r', '\n']).to_string());
-    if passphrase.is_empty() {
-        anyhow::bail!("no passphrase on stdin");
+        .with_context(|| format!("read {what} from stdin"))?;
+    let secret = Zeroizing::new(raw.trim_end_matches(['\r', '\n']).to_string());
+    if secret.is_empty() {
+        anyhow::bail!("no {what} on stdin");
     }
-    Ok(passphrase)
+    Ok(secret)
+}
+
+/// Fetches the memory passphrase from OpenBao, if the config names a source.
+/// The OpenBao token comes from stdin and is used for this one read. Nothing
+/// here logs the token or the passphrase.
+///
+/// Returns `None` when the config has no source and no token was given, so the
+/// store reports its usual "no encryption key" refusal.
+async fn fetch_startup_passphrase(
+    config_path: &Path,
+    token_from_stdin: bool,
+) -> Result<Option<Zeroizing<String>>> {
+    let config = memory::load_config(config_path)?;
+    let Some(source) = config.passphrase_openbao.as_ref() else {
+        if token_from_stdin {
+            anyhow::bail!(
+                "--openbao-token-stdin was given, but the config has no passphrase_openbao section"
+            );
+        }
+        return Ok(None);
+    };
+    if !token_from_stdin {
+        anyhow::bail!(
+            "the config fetches the passphrase from OpenBao: pass --openbao-token-stdin, \
+             with the OpenBao token on stdin"
+        );
+    }
+    let token = read_stdin_secret("OpenBao token")?;
+    let client = OpenBaoClient::new(&source.addr, TokenSource::memory(&token)?)?;
+    drop(token);
+    let secret = client
+        .read_secret(&source.path)
+        .await
+        .context("read the memory passphrase from OpenBao")?;
+    let value = secret
+        .get(&source.field)
+        .and_then(|value| value.as_str())
+        .with_context(|| {
+            format!(
+                "OpenBao secret at {} has no string field {:?}",
+                source.path, source.field
+            )
+        })?;
+    if value.is_empty() {
+        anyhow::bail!("the passphrase in OpenBao is empty");
+    }
+    tracing::info!("memory passphrase fetched from OpenBao");
+    Ok(Some(Zeroizing::new(value.to_string())))
 }
 
 fn expand(path: &std::path::Path) -> PathBuf {
