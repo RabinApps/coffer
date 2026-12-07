@@ -720,6 +720,26 @@ const META_TABLE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS coffer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
 pub const META_KDF_SALT: &str = "kdf_salt";
 pub const META_PASSPHRASE_CHECK: &str = "passphrase_check";
+/// Which key source sealed this database: "key_file" or "passphrase". Absent in
+/// databases created before the row existed; those are claimed on next open.
+pub const META_KEY_SOURCE: &str = "key_source";
+
+/// The key source a database is bound to. A database is opened only by the
+/// source it was first sealed with, or by a rekey to passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    KeyFile,
+    Passphrase,
+}
+
+impl KeySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeySource::KeyFile => "key_file",
+            KeySource::Passphrase => "passphrase",
+        }
+    }
+}
 
 /// Opens the database for metadata access, creating it privately if needed.
 /// Does not create the memories table; that happens in `MemoryStore::open`.
@@ -751,22 +771,69 @@ pub fn meta_get(path: &Path, key: &str) -> Result<Option<String>> {
     .context("read metadata")
 }
 
-/// Stores several metadata values in one transaction, keeping any value that
-/// already exists. Init writes the salt and check together, so a crash cannot
-/// leave a salt without its check.
-pub fn meta_put_all_if_absent(path: &Path, entries: &[(&str, String)]) -> Result<()> {
+/// Records which key source a database uses, and writes `meta` entries that
+/// keep any value already present. Runs in one Immediate transaction, so the
+/// checks and the writes are atomic with respect to any other process.
+///
+/// Refuses when the database already records the other key source. A key file
+/// cannot claim a database that has a passphrase salt, since rekey is the only
+/// supported way from key file to passphrase. Init writes the salt, check and
+/// source together, so a crash cannot leave one without the others.
+pub fn meta_claim_key_source(
+    path: &Path,
+    source: KeySource,
+    meta: &[(&str, String)],
+) -> Result<()> {
     let mut conn = open_meta_connection(path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .context("begin metadata write")?;
-    for (key, value) in entries {
+        .context("begin key source claim")?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT value FROM coffer_meta WHERE key = ?1",
+            params![META_KEY_SOURCE],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read key source")?;
+    if let Some(existing) = existing.as_deref() {
+        if existing != source.as_str() {
+            bail!(
+                "database key source is {existing}; a {} cannot open it. Start with the \
+                 matching key source, or run `coffer-memory rekey --to-passphrase` first",
+                source.as_str()
+            );
+        }
+    }
+    if source == KeySource::KeyFile {
+        let salt: Option<String> = tx
+            .query_row(
+                "SELECT value FROM coffer_meta WHERE key = ?1",
+                params![META_KDF_SALT],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read KDF salt")?;
+        if salt.is_some() {
+            bail!(
+                "the database is passphrase-protected; remove key_file from the config and \
+                 start with --passphrase-stdin"
+            );
+        }
+    }
+    for (key, value) in meta {
         tx.execute(
             "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
             params![key, value],
         )
         .context("write metadata")?;
     }
-    tx.commit().context("commit metadata write")?;
+    tx.execute(
+        "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+        params![META_KEY_SOURCE, source.as_str()],
+    )
+    .context("write key source")?;
+    tx.commit().context("commit key source claim")?;
     Ok(())
 }
 
@@ -864,6 +931,13 @@ pub fn reseal_database(
         )
         .context("write metadata")?;
     }
+    // Rekey is the supported move from key file to passphrase, so the source
+    // is switched in the same transaction as the salt and check.
+    tx.execute(
+        "INSERT OR REPLACE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+        params![META_KEY_SOURCE, KeySource::Passphrase.as_str()],
+    )
+    .context("write key source")?;
     tx.commit().context("commit re-seal")?;
     Ok(resealed)
 }

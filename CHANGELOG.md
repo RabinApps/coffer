@@ -28,16 +28,23 @@ All notable changes to this project are documented here. The format follows
 
 Follow these steps in order when upgrading from 0.3.0.
 
-1. Back up the memory database and its audit log.
-2. Key-file installs only: set `"trusted_host": true` in the memory config, then
+1. Stop `coffer` and `coffer-memory`. A running `serve` holds the audit log lock,
+   so the rekey cannot run while it is up.
+2. Back up the memory database, its `-wal` file, its audit log, and the key file.
+   The backup is encrypted under the old key, so keep the key file with it.
+3. Key-file installs only: set `"trusted_host": true` in the memory config, then
    run `coffer-memory --config <config> --passphrase-stdin rekey --to-passphrase`.
    The rekey needs the current `key_file`, so it can run only while trust is on.
-3. Remove `key_file` from the memory config and delete the key file and any
-   backups of it.
-4. Set `"trusted_host"` to `false` (or remove it) in both configs, and use
-   `--openbao-token-stdin` and `--passphrase-stdin` at startup. Set `openbao_addr`
-   to an `https` address.
-5. Restart both services and confirm the `host trust posture` log line.
+4. Remove `key_file` from the memory config. Keep the old key file, mode 600,
+   off-host with the step-2 backup. Delete it from the host only after you have
+   restored that backup and confirmed it opens. Otherwise the backup cannot be
+   read.
+5. Coffer: remove `token_file` from the Coffer config. Startup refuses it when
+   `trusted_host` is false, before `--openbao-token-stdin` is read.
+6. Set `"trusted_host"` to `false` (or remove it) in both configs. Use
+   `--openbao-token-stdin` and `--passphrase-stdin` at startup, and set
+   `openbao_addr` to an `https` address.
+7. Restart both services and confirm the `host trust posture` log line.
 
 ### Added
 

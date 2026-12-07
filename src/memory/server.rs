@@ -258,9 +258,10 @@ async fn ensure_namespace(
 }
 
 /// Applies the default and cap to a list request's limit. The offset is passed
-/// through unchanged, so HTTP and MCP return the same page. The store answers
-/// with an empty, truncated page once `offset + limit` exceeds
-/// [`MAX_SEARCH_SCAN`]. Returns `(limit, offset)`.
+/// through unchanged, so HTTP and MCP return the same page. When `offset + limit`
+/// exceeds [`MAX_SEARCH_SCAN`], the store returns the in-window part of the page
+/// and marks it truncated. An offset at or past the window gives an empty,
+/// truncated page. Returns `(limit, offset)`.
 fn search_window(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
     let limit = limit.unwrap_or(50).clamp(1, 500);
     let offset = offset.unwrap_or(0);

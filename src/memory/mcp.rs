@@ -480,7 +480,9 @@ impl McpServer {
                 } else if !agent.namespaces.is_empty() {
                     return Err(client_error("namespace is required for this agent"));
                 }
-                let page = store.search(&self.agent_name, &filter)?;
+                let page = store
+                    .search(&self.agent_name, &filter)
+                    .map_err(classify_store_error)?;
                 let truncated = page.truncated;
                 let memories = page.records;
                 audit

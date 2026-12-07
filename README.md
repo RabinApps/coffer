@@ -256,8 +256,9 @@ printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory
   hostname. `/v1/health` is unauthenticated, and the proxy sends no token to it.
   `/v1/memories` and `/v1/memories/{id}` require an agent bearer token. The MCP
   process cannot present Cloudflare Access credentials, so Access must exempt
-  every path it calls: `/v1/health`, `/v1/memories`, and `/v1/memories/{id}` (the
-  id path is a prefix match). The bearer token is then the only gate on the
+  every path it calls: `/v1/health`, `/v1/whoami`, `/v1/memories`, and
+  `/v1/memories/{id}` (the id path is a prefix match). `/v1/whoami` still requires
+  the agent bearer token. The bearer token is then the only gate on the
   memory routes, so apply rate limiting at the edge. The tunnel's TLS ends at
   Cloudflare, so the post-quantum hybrid group covers only the edge's leg, not
   the whole path. This tunnel setup has not been tested end to end.

@@ -89,8 +89,12 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
                 key_file.display()
             );
         }
-        return crypto::Cipher::load(key_file)
-            .with_context(|| format!("load key file: {}", key_file.display()));
+        let cipher = crypto::Cipher::load(key_file)
+            .with_context(|| format!("load key file: {}", key_file.display()))?;
+        // Bind the database to the key file. Refused if a passphrase already
+        // owns it, even when a different audit log let this start proceed.
+        store::meta_claim_key_source(&config.db_path, store::KeySource::KeyFile, &[])?;
+        return Ok(cipher);
     }
     let passphrase = passphrase.context(
         "no encryption key: this host is untrusted, so the key comes from a passphrase; \
@@ -102,7 +106,8 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
     }
 
     if store::meta_get(db, store::META_KDF_SALT)?.is_none() {
-        // First start. Salt and check go in one transaction. If another
+        // First start. Salt, check and key source go in one transaction, which
+        // also refuses a database already bound to a key file. If another
         // process wins the race, its values are used below, not ours.
         if store::row_count(db)? > 0 {
             bail!(
@@ -114,8 +119,9 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
         let salt = crypto::new_kdf_salt();
         let cipher = crypto::Cipher::from_passphrase(passphrase, &salt)?;
         let envelope = cipher.seal(PASSPHRASE_CHECK_PLAIN, PASSPHRASE_CHECK_AAD)?;
-        store::meta_put_all_if_absent(
+        store::meta_claim_key_source(
             db,
+            store::KeySource::Passphrase,
             &[
                 (store::META_KDF_SALT, STANDARD.encode(salt)),
                 (store::META_PASSPHRASE_CHECK, envelope),
@@ -156,6 +162,10 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
     if plaintext != PASSPHRASE_CHECK_PLAIN {
         bail!("passphrase check decrypted to unexpected content; the database metadata may be damaged");
     }
+    // A passphrase database from before key_source existed has a salt but no
+    // source row. Now that the check has verified, record it, so a key file
+    // cannot later open this database.
+    store::meta_claim_key_source(db, store::KeySource::Passphrase, &[])?;
     Ok(cipher)
 }
 
