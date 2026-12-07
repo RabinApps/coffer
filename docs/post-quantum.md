@@ -66,9 +66,13 @@ encryption, a KEM adds nothing: there is no second party and no key transport.
   terminator that supports a hybrid key exchange. Cloudflare's edge offers
   `X25519MLKEM768`; a local `rustls`/`aws-lc-rs` proxy can enable the same
   group.
-- **The key file is only as protected as the host.** FileVault, `0600`
-  permissions, and encrypted backups matter more than the cipher choice. An
-  attacker who can read the key file and the database can decrypt both.
+- **The key comes from a passphrase by default.** The AES key is derived with
+  Argon2id (64 MiB, three passes) from a passphrase given on stdin at startup.
+  The database stores only a salt and a check value. A key file is accepted only
+  with `trusted_host: true`, and then it is only as protected as the host:
+  FileVault, `0600` permissions, and encrypted backups matter more than the
+  cipher choice, and an attacker who can read the key file and the database can
+  decrypt both.
 - **Audit entries are tamper-evident, not tamper-proof.** The hash chain
   detects edits and reordering; it cannot stop someone with write access from
   replacing the whole file.
@@ -113,11 +117,20 @@ OpenSSL 3.5 or later) should complete the handshake.
 
 ## Key management
 
-Generate the key once:
+Untrusted host (the default): the key comes from a passphrase, typed once per
+start and never written to disk. Use at least 12 characters. The first start
+records the salt and check value in the database.
 
 ```bash
-coffer-memory keygen --out ~/.coffer/memory.key
+read -rs PASS                       # nothing is echoed
+printf '%s\n' "$PASS" | coffer-memory --config ~/.coffer/memory-config.json --passphrase-stdin check
 ```
+
+A trusted host can still use a key file: set `trusted_host: true` and
+`key_file`, then run `coffer-memory keygen --out ~/.coffer/memory.key`. To move
+such a database to a passphrase, run `coffer-memory --passphrase-stdin rekey
+--to-passphrase` once, remove `key_file`, and delete the key file and any backups
+of it.
 
 Operational rules:
 

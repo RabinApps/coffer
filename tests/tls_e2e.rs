@@ -94,6 +94,7 @@ fn write_config(dir: &Path, port: u16, tls: Option<serde_json::Value>) -> PathBu
         "port": port,
         "db_path": dir.join("memory.db"),
         "key_file": key_path,
+        "trusted_host": true,
         "audit_log": dir.join("audit.log"),
         "crypto": { "algorithm": "aes-256-gcm" },
     });

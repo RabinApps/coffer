@@ -5,6 +5,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- The host running Coffer and Coffer Memory is untrusted by default. Set
+  `"trusted_host": true` in a config to restore the previous assumption. Startup
+  refuses a configuration that depends on host trust and names the field to
+  change.
+- Coffer: a `token_file` is refused unless `trusted_host` is true. Pass the
+  OpenBao token with `--openbao-token-stdin`; it is held in memory only.
+- Coffer: OpenBao must use `https`, including on loopback, unless `trusted_host`
+  is true.
+- Coffer: `exec` actions are refused unless `trusted_host` is true or the action
+  sets `allow_on_untrusted_host`.
+- Coffer Memory: a `key_file` is refused unless `trusted_host` is true. The key
+  comes from a passphrase on stdin (`--passphrase-stdin`), derived with
+  Argon2id. Existing key-file databases move with
+  `coffer-memory rekey --to-passphrase`.
+- `coffer-memory mcp` cannot read a passphrase, because stdin carries the MCP
+  protocol. On an untrusted host, run MCP with `--upstream` (see Added).
+
+### Added
+
+- `coffer-memory mcp --upstream <url>` (or `COFFER_MEMORY_UPSTREAM`) runs MCP in
+  proxy mode. Tool calls go to a running `serve`, which holds the key, so the MCP
+  process needs no passphrase or key file. The URL must be https, or http to
+  loopback. Proxied audit entries carry `"transport": "mcp"`.
+- `trusted_host` in both configs, and a startup log line that reports the trust
+  posture (`host trust posture`) without any token or path.
+- `coffer --openbao-token-stdin` reads Coffer's OpenBao token at startup.
+- `coffer-memory --passphrase-stdin` and `coffer-memory rekey --to-passphrase`.
+- `allow_on_untrusted_host` on an `exec` action.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

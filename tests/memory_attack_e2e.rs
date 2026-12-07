@@ -47,6 +47,7 @@ fn setup() -> Env {
         // Port 0: the server binds and reports the address it got (see `start`).
         "port": 0,
         "db_path": db,
+        "trusted_host": true,
         "key_file": key,
         "audit_log": audit,
         "crypto": { "algorithm": "aes-256-gcm" },

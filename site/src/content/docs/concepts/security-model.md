@@ -7,6 +7,9 @@ sidebar:
 
 ## Guard rails
 
+- The host is untrusted by default. Coffer refuses a `token_file`, a `key_file`,
+  plain-http OpenBao on loopback, and `exec` actions, unless `trusted_host` is
+  true or the action sets `allow_on_untrusted_host`.
 - URL placeholders cannot change the scheme, host, or port of a request.
 - `{{param.*}}` placeholders are never allowed in headers.
 - `exec` parameters are opt-in (`"allow_params": true`).
@@ -30,8 +33,10 @@ sidebar:
 
 ## What Coffer does not protect against
 
-- **A compromised host.** Coffer assumes the machine it runs on is trusted.
-  Anyone who can read Coffer's token file or the memory key file can read secrets.
+- **A compromised host, while a secret is in use.** Coffer keeps no token or key
+  file on an untrusted host, so at rest there is nothing to steal. Root on the
+  same machine can still read Coffer's memory during an `http` action. Setting
+  `trusted_host: true` is an explicit choice to trust the host.
 - **A compromised OpenBao.** Coffer trusts OpenBao's responses.
 - **Secrets in `argv`.** A secret passed as a command-line argument is visible to
   other local users through `ps` (and `/proc/<pid>/cmdline` on Linux) for as long

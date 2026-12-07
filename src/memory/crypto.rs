@@ -12,6 +12,15 @@ const ENVELOPE_PREFIX: &str = "coffer:v1";
 const KEY_PREFIX: &str = "coffer-key-v1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+/// Salt length for passphrase key derivation. Stored in the database, not secret.
+pub const KDF_SALT_LEN: usize = 16;
+/// Shortest passphrase accepted. Argon2id slows guessing, but a short phrase is
+/// still guessable offline if the database leaks.
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
+/// Argon2id cost: 64 MiB, three passes, one lane.
+const ARGON2_MEMORY_KIB: u32 = 64 * 1024;
+const ARGON2_PASSES: u32 = 3;
+const ARGON2_LANES: u32 = 1;
 
 /// Encrypts memory values at rest with AES-256-GCM.
 ///
@@ -23,7 +32,46 @@ pub struct Cipher {
     key: [u8; KEY_LEN],
 }
 
+/// Rejects passphrases too short to resist guessing. The caller strips the
+/// line ending before calling.
+pub fn check_passphrase(passphrase: &str) -> Result<()> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+        bail!("passphrase must be at least {MIN_PASSPHRASE_CHARS} characters");
+    }
+    Ok(())
+}
+
+pub fn new_kdf_salt() -> [u8; KDF_SALT_LEN] {
+    let mut salt = [0u8; KDF_SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    salt
+}
+
 impl Cipher {
+    /// Derives the encryption key from a passphrase with Argon2id. Nothing is
+    /// written to disk; the key lives only in this process.
+    pub fn from_passphrase(passphrase: &str, salt: &[u8]) -> Result<Self> {
+        if salt.len() < KDF_SALT_LEN {
+            bail!("KDF salt must be at least {KDF_SALT_LEN} bytes");
+        }
+        let params = argon2::Params::new(
+            ARGON2_MEMORY_KIB,
+            ARGON2_PASSES,
+            ARGON2_LANES,
+            Some(KEY_LEN),
+        )
+        .map_err(|error| anyhow::anyhow!("argon2 parameters: {error}"))?;
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut key = [0u8; KEY_LEN];
+        argon2
+            .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+            .map_err(|error| anyhow::anyhow!("derive key from passphrase: {error}"))?;
+        let cipher = Self { key };
+        key.zeroize();
+        Ok(cipher)
+    }
+
     /// Writes a new key file with mode 0600.
     ///
     /// Without `force` an existing file is never touched. With `force` the old

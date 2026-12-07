@@ -3,6 +3,7 @@ use super::auth::{allows_namespace, authenticate_digest, hash_token};
 use super::config::{validate_namespace, Limits, MemoryAgent, MemoryConfigStore};
 use super::guard;
 use super::store::{ListFilter, MemoryStore, SaveInput};
+use super::upstream::{Upstream, UpstreamError};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::fmt;
@@ -21,12 +22,16 @@ const SESSION_REVOKED: i64 = -32001;
 /// Session state fixed at startup. The token itself is not kept, only its
 /// digest, and the agent is re-checked against the current config on every
 /// tool call so revocation takes effect without restarting.
+///
+/// Two modes. Direct mode opens the store and needs the key. Proxy mode
+/// forwards each tool call to a running `serve` and holds no key.
 pub struct McpServer {
     agent_name: String,
     token_hash: String,
-    config_store: Arc<MemoryConfigStore>,
-    store: Arc<MemoryStore>,
-    audit: AuditLog,
+    config_store: Option<Arc<MemoryConfigStore>>,
+    store: Option<Arc<MemoryStore>>,
+    audit: Option<AuditLog>,
+    upstream: Option<Upstream>,
 }
 
 /// The agent and limits resolved from the config that was current for one call.
@@ -159,9 +164,22 @@ impl McpServer {
         Self {
             agent_name,
             token_hash: hash_token(token),
-            config_store,
-            store,
-            audit,
+            config_store: Some(config_store),
+            store: Some(store),
+            audit: Some(audit),
+            upstream: None,
+        }
+    }
+
+    /// Proxy mode: tool calls go to `upstream`. No key or store is opened here.
+    pub fn proxy(agent_name: String, token: &str, upstream: Upstream) -> Self {
+        Self {
+            agent_name,
+            token_hash: hash_token(token),
+            config_store: None,
+            store: None,
+            audit: None,
+            upstream: Some(upstream),
         }
     }
 
@@ -255,6 +273,17 @@ impl McpServer {
                 "notifications/initialized" | "notifications/cancelled" => None,
                 "ping" => Some(success(id.clone(), json!({}))),
                 "tools/list" => Some(success(id.clone(), json!({ "tools": tool_definitions() }))),
+                "tools/call" if self.upstream.is_some() => match self.call_upstream(params).await {
+                    Some(result) => Some(success(id.clone(), result)),
+                    None => {
+                        close_session = true;
+                        Some(error(
+                            id.clone(),
+                            SESSION_REVOKED,
+                            "agent authentication failed; session closed",
+                        ))
+                    }
+                },
                 "tools/call" => match self.authenticate() {
                     Some(caller) => {
                         Some(success(id.clone(), self.call_tool(params, &caller).await))
@@ -289,7 +318,8 @@ impl McpServer {
     /// agent is gone, its token digest no longer matches, or the config cannot
     /// be read. An unreadable config fails closed.
     fn authenticate(&self) -> Option<Caller> {
-        let config = match self.config_store.get() {
+        let config_store = self.config_store.as_ref()?;
+        let config = match config_store.get() {
             Ok(config) => config,
             Err(error) => {
                 tracing::error!(error = ?error, "memory config unavailable; closing session");
@@ -313,23 +343,90 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let result = self.dispatch(name, arguments, caller).await;
-        match result {
-            Ok(value) => json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&value).unwrap_or_default(),
-                }],
-                "isError": false,
-            }),
-            Err(error) => json!({
-                "content": [{ "type": "text", "text": tool_error_text(&error) }],
-                "isError": true,
-            }),
+        tool_result(self.dispatch(name, arguments, caller).await)
+    }
+
+    /// Proxy mode: runs one tool call against the upstream service. `None`
+    /// means the service refused the agent token, so the session must end.
+    async fn call_upstream(&self, params: Value) -> Option<Value> {
+        let upstream = self.upstream.as_ref()?;
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        match self.dispatch_upstream(upstream, name, arguments).await {
+            Ok(value) => Some(tool_result(Ok(value))),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<UpstreamError>(),
+                    Some(UpstreamError::Unauthorized)
+                ) =>
+            {
+                None
+            }
+            Err(error) => Some(tool_result(Err(error))),
+        }
+    }
+
+    /// The same tools as direct mode, validated the same way, but executed by
+    /// `serve`, which does the namespace, size, and guard checks and the audit.
+    async fn dispatch_upstream(
+        &self,
+        upstream: &Upstream,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        match name {
+            "memory_save" => {
+                let _: SaveInput = serde_json::from_value(arguments.clone())
+                    .map_err(|_| client_error("invalid arguments"))?;
+                let response = remote(upstream.save(&arguments).await)?;
+                Ok(json!({ "memory": response["memory"] }))
+            }
+            "memory_search" | "memory_list" => {
+                let filter = parse_list_filter(&arguments)?;
+                let mut query: Vec<(&str, String)> = vec![
+                    ("limit", filter.limit.to_string()),
+                    ("offset", filter.offset.to_string()),
+                ];
+                if let Some(text) = filter.query {
+                    query.push(("q", text));
+                }
+                if let Some(kind) = filter.kind {
+                    query.push(("kind", kind));
+                }
+                if let Some(namespace) = filter.namespace {
+                    query.push(("namespace", namespace));
+                }
+                let response = remote(upstream.list(&query).await)?;
+                Ok(json!({
+                    "count": response["count"],
+                    "memories": response["memories"],
+                    "truncated": response["truncated"],
+                }))
+            }
+            "memory_get" => {
+                let id = required_string(&arguments, "id")?;
+                let response = remote(upstream.get(&id).await)?;
+                Ok(json!({ "memory": response["memory"] }))
+            }
+            "memory_forget" => {
+                let id = required_string(&arguments, "id")?;
+                remote(upstream.forget(&id).await)?;
+                Ok(json!({ "id": id, "forgotten": true }))
+            }
+            _ => Err(client_error(format!("unknown tool: {name}"))),
         }
     }
 
     async fn dispatch(&self, name: &str, arguments: Value, caller: &Caller) -> Result<Value> {
+        let (Some(store), Some(audit)) = (self.store.as_ref(), self.audit.as_ref()) else {
+            anyhow::bail!("direct mode is not configured");
+        };
         let agent = &caller.agent;
         match name {
             "memory_save" => {
@@ -347,7 +444,7 @@ impl McpServer {
                 if matches!(input.ttl_seconds, Some(ttl) if ttl <= 0) {
                     return Err(client_error("ttl_seconds must be positive"));
                 }
-                self.audit
+                audit
                     .append(json!({
                         "event": "memory_save",
                         "agent": self.agent_name,
@@ -358,11 +455,10 @@ impl McpServer {
                         "status": "attempt",
                     }))
                     .await?;
-                let record = self
-                    .store
+                let record = store
                     .save(&self.agent_name, &input)
                     .map_err(classify_store_error)?;
-                self.audit
+                audit
                     .append(json!({
                         "event": "memory_save",
                         "agent": self.agent_name,
@@ -384,10 +480,10 @@ impl McpServer {
                 } else if !agent.namespaces.is_empty() {
                     return Err(client_error("namespace is required for this agent"));
                 }
-                let page = self.store.search(&self.agent_name, &filter)?;
+                let page = store.search(&self.agent_name, &filter)?;
                 let truncated = page.truncated;
                 let memories = page.records;
-                self.audit
+                audit
                     .append(json!({
                         "event": if name == "memory_search" { "memory_search" } else { "memory_list" },
                         "agent": self.agent_name,
@@ -403,12 +499,11 @@ impl McpServer {
             }
             "memory_get" => {
                 let id = required_string(&arguments, "id")?;
-                let record = self
-                    .store
+                let record = store
                     .get(&self.agent_name, &id)?
                     .filter(|record| allows_namespace(agent, &record.namespace))
                     .ok_or_else(|| client_error("memory not found"))?;
-                self.audit
+                audit
                     .append(json!({
                         "event": "memory_get",
                         "agent": self.agent_name,
@@ -423,12 +518,12 @@ impl McpServer {
             }
             "memory_forget" => {
                 let id = required_string(&arguments, "id")?;
-                if let Some(record) = self.store.get(&self.agent_name, &id)? {
+                if let Some(record) = store.get(&self.agent_name, &id)? {
                     if !allows_namespace(agent, &record.namespace) {
                         return Err(client_error("memory not found"));
                     }
                 }
-                self.audit
+                audit
                     .append(json!({
                         "event": "memory_forget",
                         "agent": self.agent_name,
@@ -437,10 +532,10 @@ impl McpServer {
                         "status": "attempt",
                     }))
                     .await?;
-                if !self.store.forget(&self.agent_name, &id)? {
+                if !store.forget(&self.agent_name, &id)? {
                     return Err(client_error("memory not found"));
                 }
-                self.audit
+                audit
                     .append(json!({
                         "event": "memory_forget",
                         "agent": self.agent_name,
@@ -454,6 +549,34 @@ impl McpServer {
             _ => Err(client_error(format!("unknown tool: {name}"))),
         }
     }
+}
+
+/// Wraps a tool outcome in the MCP `tools/call` result shape.
+fn tool_result(result: Result<Value>) -> Value {
+    match result {
+        Ok(value) => json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&value).unwrap_or_default(),
+            }],
+            "isError": false,
+        }),
+        Err(error) => json!({
+            "content": [{ "type": "text", "text": tool_error_text(&error) }],
+            "isError": true,
+        }),
+    }
+}
+
+/// Turns an upstream outcome into a tool error. Refusals keep their
+/// client-facing detail. An unreachable service gets a fixed message. A
+/// rejected token is passed up unchanged so the session can close.
+fn remote(result: std::result::Result<Value, UpstreamError>) -> Result<Value> {
+    result.map_err(|error| match error {
+        UpstreamError::Unauthorized => anyhow::Error::new(UpstreamError::Unauthorized),
+        UpstreamError::Refused(detail) => client_error(detail),
+        UpstreamError::Unavailable => client_error("memory service unavailable"),
+    })
 }
 
 /// The store reports two deliberate client errors as plain text. Pass those

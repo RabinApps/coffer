@@ -25,6 +25,7 @@ fn write_config(dir: &Path, port: u16) -> (PathBuf, PathBuf, PathBuf) {
         "listen": "127.0.0.1",
         "port": port,
         "db_path": db_path,
+        "trusted_host": true,
         "key_file": key_path,
         "audit_log": audit_path,
         "crypto": { "algorithm": "aes-256-gcm" },

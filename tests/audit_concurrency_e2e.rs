@@ -14,6 +14,8 @@ use tempfile::TempDir;
 
 const TOKEN: &str = "audit-concurrency-token-alex";
 const WRITES: usize = 200;
+/// Concurrent requests allowed in flight; kept under the 128-entry macOS accept queue.
+const MAX_IN_FLIGHT: usize = 64;
 
 fn write_config(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let key = dir.join("memory.key");
@@ -23,6 +25,7 @@ fn write_config(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         "listen": "127.0.0.1",
         "port": 0,
         "db_path": dir.join("memory.db"),
+        "trusted_host": true,
         "key_file": key,
         "audit_log": audit_log,
         "crypto": { "algorithm": "aes-256-gcm" },
@@ -56,11 +59,17 @@ async fn parallel_memory_writes_keep_audit_chain_intact() {
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
+    // Cap requests in flight so the connect burst fits the kernel accept queue.
+    // macOS clamps the listen backlog to kern.ipc.somaxconn (128), and a larger
+    // burst is reset during connect. All WRITES still run and are asserted.
+    let in_flight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let writes: Vec<_> = (0..WRITES)
         .map(|index| {
             let client = client.clone();
             let base = base.clone();
+            let in_flight = in_flight.clone();
             tokio::spawn(async move {
+                let _slot = in_flight.acquire_owned().await.unwrap();
                 client
                     .post(format!("{base}/v1/memories"))
                     .bearer_auth(TOKEN)

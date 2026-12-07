@@ -139,6 +139,7 @@ fn write_config(
         "listen": "127.0.0.1",
         "port": port,
         "openbao_addr": base,
+        "trusted_host": true,
         "token_file": token_path.to_string_lossy(),
         "audit_log": audit.to_string_lossy(),
         "agents": {

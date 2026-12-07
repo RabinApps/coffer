@@ -40,9 +40,10 @@ mod tests {
             listen: "127.0.0.1".to_string(),
             port: 8300,
             openbao_addr: "http://127.0.0.1:8200".to_string(),
-            token_file: "/tmp/token".into(),
+            token_file: Some("/tmp/token".into()),
             audit_log: "/tmp/coffer-test-audit.log".into(),
             allow_remote: false,
+            trusted_host: true,
             agents: BTreeMap::from([(
                 "agent".to_string(),
                 Agent {

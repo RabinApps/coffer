@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use coffer::config::Config;
+use coffer::openbao::TokenSource;
 use coffer::{config, server, update};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +28,12 @@ struct Args {
     /// Override the listen address from the config (for example 0.0.0.0:8300).
     #[arg(long, env = "COFFER_LISTEN")]
     listen: Option<String>,
+
+    /// Read Coffer's OpenBao token from stdin at startup and keep it only in
+    /// memory. This is the way to run on an untrusted host, where the token
+    /// file is refused. Example: `coffer --openbao-token-stdin < token.txt`.
+    #[arg(long)]
+    openbao_token_stdin: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -88,7 +97,10 @@ async fn main() -> Result<()> {
     // Applies to --listen and COFFER_LISTEN too, not only the config file.
     config::check_listen_allowed(&addr, config.allow_remote)?;
 
-    let state = server::AppState::new(store)?;
+    let token = resolve_token(&config, args.openbao_token_stdin)?;
+    log_posture(&config, &token);
+
+    let state = server::AppState::new(store, token)?;
 
     // Best-effort: renew on startup, then every 12 hours.
     if let Err(error) = state.openbao.renew_self().await {
@@ -100,4 +112,52 @@ async fn main() -> Result<()> {
     ));
 
     server::serve(addr, state).await
+}
+
+/// Chooses where the OpenBao token comes from. A token file is only honoured
+/// on a trusted host; otherwise the token must come from stdin at startup.
+fn resolve_token(config: &Config, from_stdin: bool) -> Result<TokenSource> {
+    match (&config.token_file, from_stdin) {
+        (Some(_), true) => {
+            anyhow::bail!("set either token_file or --openbao-token-stdin, not both")
+        }
+        (Some(path), false) if config.trusted_host => Ok(TokenSource::File(path.clone())),
+        (Some(_), false) => {
+            anyhow::bail!("token_file is refused on an untrusted host; use --openbao-token-stdin")
+        }
+        (None, true) => {
+            let mut raw = zeroize::Zeroizing::new(String::new());
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .context("read OpenBao token from stdin")?;
+            TokenSource::memory(&raw).context("OpenBao token from stdin")
+        }
+        (None, false) => anyhow::bail!(
+            "no OpenBao token source: pass --openbao-token-stdin (or, with trusted_host \
+             set to true, set token_file)"
+        ),
+    }
+}
+
+/// Logs the trust posture once at startup, so the operator can see what the
+/// configuration allows. Never logs a token or a path.
+fn log_posture(config: &Config, token: &TokenSource) {
+    let exec_actions: usize = config
+        .agents
+        .values()
+        .flat_map(|agent| agent.secrets.values())
+        .flat_map(|secret| secret.actions.values())
+        .filter(|action| matches!(action, config::ActionSpec::Exec { .. }))
+        .count();
+    tracing::info!(
+        trusted_host = config.trusted_host,
+        openbao_token_source = token.label(),
+        exec_actions,
+        "host trust posture"
+    );
+    if !config.trusted_host {
+        tracing::warn!(
+            "trusted_host is false: the host is treated as untrusted; exec actions need a per-action opt-in"
+        );
+    }
 }

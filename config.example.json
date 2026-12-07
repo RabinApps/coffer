@@ -1,8 +1,8 @@
 {
   "listen": "127.0.0.1",
   "port": 8300,
-  "openbao_addr": "http://127.0.0.1:8200",
-  "token_file": "/Users/you/.openbao/broker/token",
+  "openbao_addr": "https://bao.example.internal:8200",
+  "trusted_host": false,
   "audit_log": "/Users/you/.openbao/broker/audit.log",
   "agents": {
     "hermes": {

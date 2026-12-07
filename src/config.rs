@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
 use url::Url;
 
 /// Same shape as the placeholder syntax `render` accepts.
@@ -52,13 +51,23 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "default_openbao_addr")]
     pub openbao_addr: String,
-    pub token_file: PathBuf,
+    /// Plaintext file holding Coffer's OpenBao token. Only honoured when
+    /// `trusted_host` is true. On an untrusted host, pass the token at startup
+    /// with `--openbao-token-stdin` instead, so it is never stored on disk.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
     /// Required. Every decision is written here, and a write failure fails
     /// the request, so an unaudited action can never run.
     pub audit_log: PathBuf,
     /// Must be true to bind a non-loopback address.
     #[serde(default)]
     pub allow_remote: bool,
+    /// Coffer assumes the machine it runs on is hostile unless this is true.
+    /// When false: no token file, OpenBao must be reached over https (even on
+    /// loopback), and `exec` actions are refused unless the action sets
+    /// `allow_on_untrusted_host`. Set true only on a machine you control.
+    #[serde(default)]
+    pub trusted_host: bool,
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
 }
@@ -149,6 +158,10 @@ pub enum ActionSpec {
         allow_params: bool,
         #[serde(default = "default_timeout")]
         timeout: f64,
+        /// Named, per-action opt-in for running this `exec` on an untrusted
+        /// host. Without it, `exec` is refused unless `trusted_host` is true.
+        #[serde(default)]
+        allow_on_untrusted_host: bool,
     },
 }
 
@@ -199,7 +212,7 @@ pub fn validate_timeout(timeout: f64) -> Result<()> {
 }
 
 impl ActionSpec {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, trusted_host: bool) -> Result<()> {
         match self {
             ActionSpec::Http {
                 method,
@@ -236,8 +249,17 @@ impl ActionSpec {
                 command,
                 stdin,
                 timeout,
+                allow_on_untrusted_host,
                 ..
             } => {
+                // `exec` runs a program on the Coffer host with the secret in
+                // argv or stdin, so it needs a trusted host or a named opt-in.
+                if !trusted_host && !allow_on_untrusted_host {
+                    bail!(
+                        "exec actions run on this host; set trusted_host to true, or set \
+                         allow_on_untrusted_host on this action"
+                    );
+                }
                 let program = command.first().context("command cannot be empty")?;
                 // Parameters may fill arguments, never the program itself.
                 // Otherwise an agent could choose which binary runs.
@@ -265,12 +287,26 @@ impl Config {
         if self.openbao_addr.is_empty() {
             bail!("openbao_addr cannot be empty");
         }
-        // The OpenBao token travels in every request, so plain HTTP is only
-        // allowed to a loopback address.
+        // The OpenBao token travels in every request. On a trusted host, plain
+        // HTTP is allowed to loopback only. On an untrusted host, nothing
+        // local is trusted, so https is required everywhere.
         let openbao = Url::parse(&self.openbao_addr).context("openbao_addr is not a valid URL")?;
         let host = openbao.host_str().unwrap_or_default();
-        if openbao.scheme() != "https" && !(openbao.scheme() == "http" && is_loopback(host)) {
-            bail!("openbao_addr must use https (plain http is allowed only for loopback)");
+        let plain_loopback = self.trusted_host && openbao.scheme() == "http" && is_loopback(host);
+        if openbao.scheme() != "https" && !plain_loopback {
+            if self.trusted_host {
+                bail!("openbao_addr must use https (plain http is allowed only for loopback)");
+            }
+            bail!(
+                "openbao_addr must use https while trusted_host is false; \
+                 set trusted_host to true to allow plain http on loopback"
+            );
+        }
+        if self.token_file.is_some() && !self.trusted_host {
+            bail!(
+                "token_file stores the OpenBao token in plaintext on this host; remove it and \
+                 pass the token with --openbao-token-stdin, or set trusted_host to true"
+            );
         }
         if !is_loopback(&self.listen) && !self.allow_remote {
             bail!(
@@ -301,7 +337,7 @@ impl Config {
                 validate_secret_path(&secret.path)
                     .with_context(|| format!("agent {agent_name} secret {secret_name}"))?;
                 for (action_name, action) in &secret.actions {
-                    action.validate().with_context(|| {
+                    action.validate(self.trusted_host).with_context(|| {
                         format!("agent {agent_name} secret {secret_name} action {action_name}")
                     })?;
                 }
@@ -315,7 +351,10 @@ impl Config {
 /// This keeps `coffer` usable while an operator adds an agent without a restart.
 pub struct ConfigStore {
     path: PathBuf,
-    cache: Mutex<Option<(SystemTime, Arc<Config>)>>,
+    /// The last raw text that parsed, with its config. Compared by content, not
+    /// mtime: a rewrite in the same timestamp tick must still take effect,
+    /// because the trust flags depend on it.
+    cache: Mutex<Option<(String, Arc<Config>)>>,
 }
 
 impl ConfigStore {
@@ -327,27 +366,23 @@ impl ConfigStore {
     }
 
     pub fn get(&self) -> Result<Arc<Config>> {
-        let metadata = std::fs::metadata(&self.path)
-            .with_context(|| format!("read config metadata: {}", self.path.display()))?;
-        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
+        let raw = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("read config: {}", self.path.display()))?;
         {
             let guard = self.cache.lock().expect("config cache poisoned");
-            if let Some((cached_mtime, config)) = guard.as_ref() {
-                if *cached_mtime == mtime {
+            if let Some((cached_raw, config)) = guard.as_ref() {
+                if *cached_raw == raw {
                     return Ok(config.clone());
                 }
             }
         }
 
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("read config: {}", self.path.display()))?;
         let config: Config = serde_json::from_str(&raw).context("parse config JSON")?;
         config.validate()?;
         let config = Arc::new(config);
 
         let mut guard = self.cache.lock().expect("config cache poisoned");
-        *guard = Some((mtime, config.clone()));
+        *guard = Some((raw, config.clone()));
         Ok(config)
     }
 }
@@ -377,6 +412,7 @@ mod tests {
                                 stdin: None,
                                 allow_params: false,
                                 timeout: 30.0,
+                                allow_on_untrusted_host: false,
                             },
                         )]),
                     },
@@ -387,9 +423,10 @@ mod tests {
             listen: "127.0.0.1".to_string(),
             port: 8300,
             openbao_addr: "http://127.0.0.1:8200".to_string(),
-            token_file: PathBuf::from("/tmp/token"),
+            token_file: Some(PathBuf::from("/tmp/token")),
             audit_log: PathBuf::from("/tmp/coffer-test-audit.log"),
             allow_remote: false,
+            trusted_host: true,
             agents,
         }
     }
@@ -414,6 +451,7 @@ mod tests {
             stdin: None,
             allow_params: true,
             timeout,
+            allow_on_untrusted_host: false,
         }
     }
 
@@ -510,13 +548,97 @@ mod tests {
     }
 
     #[test]
-    fn openbao_addr_requires_https_unless_loopback() {
+    fn openbao_addr_requires_https_unless_trusted_loopback() {
         let mut config = valid_config();
         config.openbao_addr = "http://bao.internal:8200".to_string();
         assert!(config.validate().is_err());
         config.openbao_addr = "https://bao.internal:8200".to_string();
         config.validate().unwrap();
         config.openbao_addr = "http://127.0.0.1:8200".to_string();
+        config.validate().unwrap();
+        config.trusted_host = false;
+        assert!(
+            config.validate().is_err(),
+            "loopback http needs trusted_host"
+        );
+    }
+
+    #[test]
+    fn untrusted_host_is_the_default_and_refuses_token_file() {
+        let json = r#"{"openbao_addr":"https://bao.internal:8200","token_file":"/tmp/t","audit_log":"/tmp/a","agents":{}}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(!config.trusted_host);
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("token_file"), "{error}");
+    }
+
+    #[test]
+    fn untrusted_host_accepts_config_without_token_file() {
+        let mut config = valid_config();
+        config.trusted_host = false;
+        config.token_file = None;
+        config.openbao_addr = "https://bao.internal:8200".to_string();
+        config.agents.get_mut("agent").unwrap().secrets.clear();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn exec_refused_on_untrusted_host_unless_action_opts_in() {
+        let mut config = with_action(exec(&["/bin/echo", "hi"], 30.0));
+        config.trusted_host = false;
+        config.token_file = None;
+        config.openbao_addr = "https://bao.internal:8200".to_string();
+        let error = format!("{:#}", config.validate().unwrap_err());
+        assert!(error.contains("allow_on_untrusted_host"), "{error}");
+
+        let mut opted_in = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec {
+            allow_on_untrusted_host,
+            ..
+        } = &mut opted_in
+        {
+            *allow_on_untrusted_host = true;
+        }
+        let mut config = with_action(opted_in);
+        // Keep only the opted-in action: valid_config's own `echo` exec is not opted in.
+        config
+            .agents
+            .get_mut("agent")
+            .unwrap()
+            .secrets
+            .get_mut("demo")
+            .unwrap()
+            .actions
+            .retain(|name, _| name == "probe");
+        config.trusted_host = false;
+        config.token_file = None;
+        config.openbao_addr = "https://bao.internal:8200".to_string();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn http_actions_allowed_on_untrusted_host() {
+        let mut config = valid_config();
+        config.trusted_host = false;
+        config.token_file = None;
+        config.openbao_addr = "https://bao.internal:8200".to_string();
+        config
+            .agents
+            .get_mut("agent")
+            .unwrap()
+            .secrets
+            .get_mut("demo")
+            .unwrap()
+            .actions = BTreeMap::from([(
+            "whoami".to_string(),
+            ActionSpec::Http {
+                method: "GET".to_string(),
+                url: "https://api.example.com/user".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout: 30.0,
+            },
+        )]);
         config.validate().unwrap();
     }
 

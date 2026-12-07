@@ -3,7 +3,9 @@ use super::crypto::Cipher;
 use super::guard;
 use anyhow::{bail, Context, Result};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
@@ -647,20 +649,7 @@ impl MemoryStore {
     }
 
     fn decode(&self, raw: RawRow) -> Result<MemoryRecord> {
-        let aad = match raw.schema_version {
-            SCHEMA_LEGACY => legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key),
-            SCHEMA_CURRENT => aad_v2(&AadV2 {
-                id: &raw.id,
-                agent: &raw.agent_id,
-                namespace: &raw.namespace,
-                key: &raw.key,
-                kind: &raw.kind,
-                tags: &raw.tags,
-                created_at: &raw.created_at,
-                expires_at: raw.expires_at.as_deref(),
-            }),
-            other => bail!("memory {} has unsupported schema version {other}", raw.id),
-        };
+        let aad = raw_aad(&raw)?;
         let plaintext = self
             .inner
             .cipher
@@ -682,6 +671,177 @@ impl MemoryStore {
             expires_at: raw.expires_at,
         })
     }
+}
+
+/// The associated data a row was sealed with, chosen by its schema version.
+fn raw_aad(raw: &RawRow) -> Result<String> {
+    Ok(match raw.schema_version {
+        SCHEMA_LEGACY => legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key),
+        SCHEMA_CURRENT => aad_v2(&AadV2 {
+            id: &raw.id,
+            agent: &raw.agent_id,
+            namespace: &raw.namespace,
+            key: &raw.key,
+            kind: &raw.kind,
+            tags: &raw.tags,
+            created_at: &raw.created_at,
+            expires_at: raw.expires_at.as_deref(),
+        }),
+        other => bail!("memory {} has unsupported schema version {other}", raw.id),
+    })
+}
+
+/// Metadata that must be readable before the encryption key exists: the
+/// passphrase KDF salt and a passphrase check value. Kept in its own table.
+/// None of it is secret; the check value is a ciphertext of a fixed string.
+const META_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS coffer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+pub const META_KDF_SALT: &str = "kdf_salt";
+pub const META_PASSPHRASE_CHECK: &str = "passphrase_check";
+
+/// Opens the database for metadata access, creating it privately if needed.
+/// Does not create the memories table; that happens in `MemoryStore::open`.
+fn open_meta_connection(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+            restrict_dir(parent);
+        }
+    }
+    ensure_db_file(path)?;
+    let conn = Connection::open(path)
+        .with_context(|| format!("open memory database: {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(META_TABLE_SQL)
+        .context("create metadata table")?;
+    Ok(conn)
+}
+
+pub fn meta_get(path: &Path, key: &str) -> Result<Option<String>> {
+    let conn = open_meta_connection(path)?;
+    conn.query_row(
+        "SELECT value FROM coffer_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("read metadata")
+}
+
+/// Stores several metadata values in one transaction, keeping any value that
+/// already exists. Init writes the salt and check together, so a crash cannot
+/// leave a salt without its check.
+pub fn meta_put_all_if_absent(path: &Path, entries: &[(&str, String)]) -> Result<()> {
+    let mut conn = open_meta_connection(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin metadata write")?;
+    for (key, value) in entries {
+        tx.execute(
+            "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    }
+    tx.commit().context("commit metadata write")?;
+    Ok(())
+}
+
+/// Stores a metadata value only if none exists yet. Returns whether it wrote.
+pub fn meta_put_if_absent(path: &Path, key: &str, value: &str) -> Result<bool> {
+    let conn = open_meta_connection(path)?;
+    let written = conn
+        .execute(
+            "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    Ok(written == 1)
+}
+
+/// Number of memory rows, counting rows whose schema is unknown too. Zero when
+/// the table has not been created yet.
+pub fn row_count(path: &Path) -> Result<i64> {
+    let conn = open_meta_connection(path)?;
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memories'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(0);
+    }
+    conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .context("count memories")
+}
+
+/// Re-seals every memory from `old` to `new` and writes `meta` entries in one
+/// transaction. Either every row and the metadata change, or nothing does.
+/// Returns the number of rows re-sealed.
+pub fn reseal_database(
+    path: &Path,
+    old: &Cipher,
+    new: &Cipher,
+    meta: &[(&str, String)],
+) -> Result<usize> {
+    let mut conn = open_meta_connection(path)?;
+    // Immediate takes the write lock now, so two concurrent re-seals cannot
+    // both pass the "not yet protected" check below.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin re-seal")?;
+    let already: Option<String> = tx
+        .query_row(
+            "SELECT value FROM coffer_meta WHERE key = ?1",
+            params![META_KDF_SALT],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read metadata")?;
+    if already.is_some() {
+        bail!("the database is already passphrase-protected");
+    }
+    // A database with no memories table yet has nothing to re-seal.
+    let table_exists: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memories'",
+        [],
+        |row| row.get(0),
+    )?;
+    let rows = if table_exists == 0 {
+        Vec::new()
+    } else {
+        tx.prepare(&format!("SELECT {SELECT_COLUMNS} FROM memories"))
+            .context("prepare re-seal")?
+            .query_map([], raw_from_row)
+            .context("query memories for re-seal")?
+            .collect::<rusqlite::Result<Vec<RawRow>>>()
+            .context("read memories for re-seal")?
+    };
+
+    let mut resealed = 0usize;
+    for raw in &rows {
+        let aad = raw_aad(raw)?;
+        let plaintext = old
+            .open(&raw.value_enc, aad.as_bytes())
+            .with_context(|| format!("memory {} failed to decrypt; re-seal rolled back", raw.id))?;
+        let value_enc = new.seal(&plaintext, aad.as_bytes())?;
+        resealed += tx
+            .execute(
+                "UPDATE memories SET value_enc = ?2 WHERE id = ?1",
+                params![raw.id, value_enc],
+            )
+            .context("write re-sealed memory")?;
+    }
+    for (key, value) in meta {
+        tx.execute(
+            "INSERT OR REPLACE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    }
+    tx.commit().context("commit re-seal")?;
+    Ok(resealed)
 }
 
 /// Legacy (schema 1) associated data. Kept only to read and migrate old rows.

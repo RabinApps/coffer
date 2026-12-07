@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 pub const SUPPORTED_SUITE: &str = "aes-256-gcm";
 /// Largest allowed `limits.max_value_bytes` (1 MiB).
@@ -120,8 +119,12 @@ pub struct MemoryConfig {
     #[serde(default = "default_port")]
     pub port: u16,
     pub db_path: PathBuf,
-    /// 32-byte key file. Generate it with `coffer-memory keygen`.
-    pub key_file: PathBuf,
+    /// 32-byte key file, made with `coffer-memory keygen`. Only honoured when
+    /// `trusted_host` is true: a key file on the same host as the database
+    /// lets anyone with host access read every value. When it is absent, the
+    /// key is derived from a passphrase given at startup (`--passphrase-stdin`).
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
     /// Hash-chained audit log. Required: the service refuses to run without it.
     pub audit_log: PathBuf,
     #[serde(default)]
@@ -133,6 +136,11 @@ pub struct MemoryConfig {
     /// Refuse to bind a non-loopback address unless this is explicitly set.
     #[serde(default)]
     pub allow_remote: bool,
+    /// The service assumes the machine it runs on is hostile unless this is
+    /// true. When false, `key_file` is refused and the encryption key must come
+    /// from a passphrase at startup, so the host never holds it.
+    #[serde(default)]
+    pub trusted_host: bool,
     /// Serve HTTPS with a hybrid post-quantum key exchange instead of plain HTTP.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -175,6 +183,12 @@ impl MemoryConfig {
             bail!(
                 "limits.scan_limit is {} but may be at most {MAX_SCAN_LIMIT}",
                 self.limits.scan_limit
+            );
+        }
+        if self.key_file.is_some() && !self.trusted_host {
+            bail!(
+                "key_file keeps the encryption key on this host; remove it and use a passphrase \
+                 (--passphrase-stdin), or set trusted_host to true"
             );
         }
         if !self.allow_remote && !is_loopback(&self.listen) {
@@ -264,7 +278,10 @@ pub fn validate_namespace(namespace: &str) -> Result<()> {
 /// operator can add an agent without restarting the service.
 pub struct MemoryConfigStore {
     path: PathBuf,
-    cache: Mutex<Option<(SystemTime, Arc<MemoryConfig>)>>,
+    /// The last raw text that parsed, with its config. Compared by content, not
+    /// mtime: a rewrite in the same timestamp tick must still take effect,
+    /// because the trust flags depend on it.
+    cache: Mutex<Option<(String, Arc<MemoryConfig>)>>,
 }
 
 impl MemoryConfigStore {
@@ -276,28 +293,24 @@ impl MemoryConfigStore {
     }
 
     pub fn get(&self) -> Result<Arc<MemoryConfig>> {
-        let metadata = std::fs::metadata(&self.path)
-            .with_context(|| format!("read config metadata: {}", self.path.display()))?;
-        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
+        let raw = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("read config: {}", self.path.display()))?;
         {
             let guard = self.cache.lock().expect("config cache poisoned");
-            if let Some((cached_mtime, config)) = guard.as_ref() {
-                if *cached_mtime == mtime {
+            if let Some((cached_raw, config)) = guard.as_ref() {
+                if *cached_raw == raw {
                     return Ok(config.clone());
                 }
             }
         }
 
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("read config: {}", self.path.display()))?;
         let config: MemoryConfig =
             serde_json::from_str(&raw).context("parse memory config JSON")?;
         config.validate()?;
         let config = Arc::new(config);
 
         let mut guard = self.cache.lock().expect("config cache poisoned");
-        *guard = Some((mtime, config.clone()));
+        *guard = Some((raw, config.clone()));
         Ok(config)
     }
 }
@@ -311,7 +324,7 @@ mod tests {
             listen: "127.0.0.1".to_string(),
             port: 8301,
             db_path: "/tmp/memory.db".into(),
-            key_file: "/tmp/memory.key".into(),
+            key_file: Some("/tmp/memory.key".into()),
             audit_log: "/tmp/memory-audit.log".into(),
             crypto: CryptoConfig::default(),
             limits: Limits::default(),
@@ -323,6 +336,7 @@ mod tests {
                 },
             )]),
             allow_remote: false,
+            trusted_host: true,
             tls: None,
         }
     }

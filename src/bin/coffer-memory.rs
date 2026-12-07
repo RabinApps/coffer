@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 /// Printed once on stdout when `serve` binds port 0, followed by the bound
 /// address (for example `COFFER_MEMORY_LISTENING 127.0.0.1:54321`).
@@ -52,6 +53,13 @@ struct Args {
     )]
     config: PathBuf,
 
+    /// Read the memory passphrase from stdin, the key source on a host that
+    /// keeps no key file. Use `read -rs` so it never reaches argv or history:
+    /// `read -rs P && printf '%s\n' "$P" | coffer-memory --passphrase-stdin serve`.
+    /// Not supported by `mcp`, whose protocol uses stdin.
+    #[arg(long, global = true)]
+    passphrase_stdin: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -84,8 +92,16 @@ enum Command {
         /// in process listings. Use --token-file or COFFER_MEMORY_TOKEN.
         #[arg(long, value_name = "TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Forward tool calls to a running `serve` at this base URL, instead of
+        /// opening the store here. Use this on an untrusted host, where the
+        /// key lives only in `serve`. Must be https, or http to loopback. Put
+        /// the URL of a Cloudflare tunnel here for a remote agent.
+        #[arg(long, value_name = "URL", env = "COFFER_MEMORY_UPSTREAM")]
+        upstream: Option<String>,
     },
-    /// Generate a 256-bit AES-256-GCM key file.
+    /// Generate a 256-bit AES-256-GCM key file. For trusted hosts only: a key
+    /// file on the same machine as the database exposes every value to anyone
+    /// with host access. Untrusted hosts use --passphrase-stdin instead.
     Keygen {
         #[arg(long, default_value = "~/.coffer/memory.key")]
         out: PathBuf,
@@ -98,6 +114,15 @@ enum Command {
     Check,
     /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
     Migrate,
+    /// Move a key-file database to passphrase protection. Needs the current
+    /// key_file in the config, so run it once on the trusted host with
+    /// trusted_host set to true and --passphrase-stdin. Afterwards, delete the
+    /// key file and any backups of it.
+    Rekey {
+        /// Required. Confirms the passphrase is the new key source.
+        #[arg(long)]
+        to_passphrase: bool,
+    },
     /// Generate a recipient key pair (X25519 + ML-KEM-768) and a sender
     /// signing key pair (ML-DSA-65).
     ///
@@ -161,7 +186,15 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum AuditAction {
     /// Verify the hash chain and the anchor. Exits non-zero on any mismatch.
-    Verify,
+    ///
+    /// The anchor is a file on this host, so an attacker who can write the log
+    /// can usually rewrite the anchor too. Pass `--expect-head` with a head
+    /// hash you copied off the host, to check the log against that instead.
+    Verify {
+        /// Head hash recorded off-host (the `head` field from an earlier run).
+        #[arg(long, value_name = "HEX")]
+        expect_head: Option<String>,
+    },
     /// Write the anchor from a log that verifies. Use once after upgrading.
     Seal,
 }
@@ -177,6 +210,18 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config_path = expand(&args.config);
+    if args.passphrase_stdin && matches!(args.command, Some(Command::Mcp { .. })) {
+        anyhow::bail!(
+            "mcp cannot read a passphrase from stdin, because stdin carries the MCP protocol; \
+             on an untrusted host, use --upstream to forward calls to a running serve"
+        );
+    }
+    let passphrase = if args.passphrase_stdin {
+        Some(read_passphrase()?)
+    } else {
+        None
+    };
+    let passphrase_ref: Option<&str> = passphrase.as_ref().map(|value| value.as_str());
 
     match args.command.unwrap_or(Command::Serve { listen: None }) {
         Command::Keygen { out, force } => {
@@ -195,7 +240,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Check => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -218,8 +263,49 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Rekey { to_passphrase } => {
+            if !to_passphrase {
+                anyhow::bail!("pass --to-passphrase to confirm the move to passphrase protection");
+            }
+            let passphrase = passphrase
+                .as_ref()
+                .context("rekey needs --passphrase-stdin for the new passphrase")?;
+            let config = memory::load_config(&config_path)?;
+            let audit =
+                memory::audit::AuditLog::open(&config.audit_log).context("open audit log")?;
+            // The attempt is recorded before anything changes. If that record
+            // cannot be written, the database is left as it was.
+            audit
+                .append(json!({ "event": "memory_rekey", "status": "started" }))
+                .await?;
+            let resealed = match memory::rekey_to_passphrase(&config_path, passphrase) {
+                Ok(resealed) => resealed,
+                Err(error) => {
+                    let _ = audit
+                        .append(json!({ "event": "memory_rekey", "status": "failed" }))
+                        .await;
+                    return Err(error);
+                }
+            };
+            audit
+                .append(json!({
+                    "event": "memory_rekey",
+                    "resealed": resealed,
+                    "status": "ok",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "resealed": resealed,
+                    "next": "remove key_file from the config and delete the key file and its backups",
+                }))?
+            );
+            Ok(())
+        }
         Command::Migrate => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let before = build.store.legacy_count()?;
             let rewritten = build.store.migrate_legacy()?;
             build
@@ -274,18 +360,20 @@ async fn main() -> Result<()> {
             out,
             force,
         } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let envelope =
                 memory::export::export_agent(&build.store, &agent, &recipient, &sign_key)?;
             // The export must never replace an input it depends on.
-            let protected: [&Path; 6] = [
+            let mut protected: Vec<&Path> = vec![
                 recipient.as_path(),
                 sign_key.as_path(),
                 config_path.as_path(),
                 build.config.db_path.as_path(),
-                build.config.key_file.as_path(),
                 build.config.audit_log.as_path(),
             ];
+            if let Some(key_file) = &build.config.key_file {
+                protected.push(key_file.as_path());
+            }
             memory::export::write_export(&out, &envelope, force, &protected)?;
             build
                 .audit
@@ -307,7 +395,7 @@ async fn main() -> Result<()> {
             sender,
             from,
         } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             // The attempt is recorded durably before any row is committed. If
             // that record cannot be written, nothing is imported.
             build
@@ -356,9 +444,20 @@ async fn main() -> Result<()> {
             // and sealing is the way to bring such a log back.
             let config = memory::load_config(&config_path)?;
             let path = &config.audit_log;
-            let verified = match action {
-                AuditAction::Verify => memory::audit::verify(path)?,
-                AuditAction::Seal => memory::audit::seal(path)?,
+            let (verified, expected) = match action {
+                AuditAction::Verify { expect_head } => {
+                    let verified = memory::audit::verify(path)?;
+                    if let Some(expected) = &expect_head {
+                        if !expected.eq_ignore_ascii_case(&verified.head) {
+                            anyhow::bail!(
+                                "audit head {} does not match the expected head {expected}",
+                                verified.head
+                            );
+                        }
+                    }
+                    (verified, expect_head.is_some())
+                }
+                AuditAction::Seal => (memory::audit::seal(path)?, false),
             };
             println!(
                 "{}",
@@ -367,12 +466,18 @@ async fn main() -> Result<()> {
                     "audit_log": path,
                     "entries": verified.entries,
                     "head": verified.head,
+                    "checked_against_off_host_head": expected,
+                    "note": if expected {
+                        serde_json::Value::Null
+                    } else {
+                        json!("anchor is a file on this host; record \"head\" off-host and re-run with --expect-head")
+                    },
                 }))?
             );
             Ok(())
         }
         Command::Serve { listen } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let legacy = build.store.legacy_count()?;
             if legacy > 0 {
                 tracing::warn!(
@@ -429,9 +534,15 @@ async fn main() -> Result<()> {
             agent,
             token_file,
             token,
+            upstream,
         } => {
             let token = resolve_token(token_file.as_deref().map(expand).as_deref(), token)?;
-            let build = memory::build(&config_path)?;
+            if let Some(url) = upstream {
+                let upstream = memory::upstream::Upstream::new(&url, &token)?;
+                upstream.health().await?;
+                return McpServer::proxy(agent, &token, upstream).run().await;
+            }
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             memory::auth::authenticate_named(&build.config, &agent, &token)
                 .ok_or_else(|| anyhow::anyhow!("invalid agent name or token"))?;
             let server =
@@ -506,6 +617,20 @@ fn read_token_file(path: &std::path::Path) -> Result<String> {
         anyhow::bail!("token file {} is empty", path.display());
     }
     Ok(token)
+}
+
+/// Reads the passphrase from stdin, without its line ending. It is held in a
+/// zeroizing buffer and checked for length before any key is derived.
+fn read_passphrase() -> Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .context("read passphrase from stdin")?;
+    let passphrase = Zeroizing::new(raw.trim_end_matches(['\r', '\n']).to_string());
+    if passphrase.is_empty() {
+        anyhow::bail!("no passphrase on stdin");
+    }
+    Ok(passphrase)
 }
 
 fn expand(path: &std::path::Path) -> PathBuf {

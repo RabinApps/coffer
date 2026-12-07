@@ -270,6 +270,19 @@ fn audit_field(input: &str) -> String {
     input.chars().take(AUDIT_FIELD_CHARS).collect()
 }
 
+/// Which front end made a request, for the audit log. The MCP proxy sends
+/// `X-Coffer-Transport: mcp`. The header is not authenticated: it labels the
+/// audit line and grants nothing, so any other value is recorded as `http`.
+fn front_end_of(headers: &HeaderMap) -> &'static str {
+    match headers
+        .get(super::upstream::TRANSPORT_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(value) if value == super::upstream::TRANSPORT_VALUE => "mcp",
+        _ => "http",
+    }
+}
+
 pub async fn list(
     State(state): State<MemoryState>,
     headers: HeaderMap,
@@ -313,6 +326,7 @@ pub async fn list(
         .audit
         .append(json!({
             "event": "memory_list",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "namespace": params.namespace,
             "kind": params.kind,
@@ -366,6 +380,7 @@ pub async fn save(
         .audit
         .append(json!({
             "event": "memory_save",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "namespace": input.namespace,
             "kind": input.kind,
@@ -384,6 +399,7 @@ pub async fn save(
         .audit
         .append(json!({
             "event": "memory_save",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": record.id,
             "namespace": record.namespace,
@@ -421,6 +437,7 @@ pub async fn get_one(
         .audit
         .append(json!({
             "event": "memory_get",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "namespace": record.namespace,
@@ -459,6 +476,7 @@ pub async fn forget(
         .audit
         .append(json!({
             "event": "memory_forget",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "status": "attempt",
@@ -478,6 +496,7 @@ pub async fn forget(
         .audit
         .append(json!({
             "event": "memory_forget",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "key": record.map(|record| record.key),

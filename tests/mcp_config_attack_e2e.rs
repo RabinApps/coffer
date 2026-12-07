@@ -75,6 +75,7 @@ impl Fixture {
             "listen": "127.0.0.1",
             "port": 8301,
             "db_path": self.path("memory.db"),
+            "trusted_host": true,
             "key_file": self.key,
             "audit_log": self.path("audit.log"),
             "crypto": { "algorithm": "aes-256-gcm" },

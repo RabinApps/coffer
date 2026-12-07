@@ -47,6 +47,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1"
+argon2 = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
