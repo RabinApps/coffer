@@ -433,12 +433,14 @@ pub async fn renew(
 pub async fn renewal_loop(state: AppState, interval: Duration) {
     loop {
         tokio::time::sleep(interval).await;
-        let allowed = state
-            .config
-            .get()
-            .map(|config| state.openbao_allowed(&config))
-            .unwrap_or(false);
-        if !allowed {
+        let config = match state.config.get() {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::error!(error = ?error, "config unreadable; skipping token renewal");
+                continue;
+            }
+        };
+        if !state.openbao_allowed(&config) {
             tracing::error!("token file in use but trusted_host is now false; skipping renewal");
             continue;
         }

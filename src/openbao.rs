@@ -74,15 +74,17 @@ impl OpenBaoClient {
         })
     }
 
-    async fn token(&self) -> Result<String> {
+    async fn token(&self) -> Result<Zeroizing<String>> {
         match &self.token {
             TokenSource::File(path) => {
-                let token = tokio::fs::read_to_string(path)
-                    .await
-                    .with_context(|| format!("read token file: {}", path.display()))?;
-                Ok(token.trim().to_string())
+                let raw = Zeroizing::new(
+                    tokio::fs::read_to_string(path)
+                        .await
+                        .with_context(|| format!("read token file: {}", path.display()))?,
+                );
+                Ok(Zeroizing::new(raw.trim().to_string()))
             }
-            TokenSource::Memory(token) => Ok(token.as_str().to_string()),
+            TokenSource::Memory(token) => Ok(Zeroizing::new(token.as_str().to_string())),
         }
     }
 
@@ -92,7 +94,7 @@ impl OpenBaoClient {
         let response = self
             .client
             .get(&url)
-            .header("X-Vault-Token", token)
+            .header("X-Vault-Token", token.as_str())
             .send()
             .await
             .context("OpenBao request failed")?;
@@ -121,7 +123,7 @@ impl OpenBaoClient {
         let response = self
             .client
             .post(&url)
-            .header("X-Vault-Token", token)
+            .header("X-Vault-Token", token.as_str())
             .json(&serde_json::json!({}))
             .send()
             .await

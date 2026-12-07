@@ -58,7 +58,12 @@ impl Upstream {
     /// Checks the address before any token is sent to it.
     pub fn new(base: &str, token: &str) -> Result<Self> {
         let url = Url::parse(base).context("upstream is not a valid URL")?;
-        let host = url.host_str().unwrap_or_default();
+        // Url keeps the brackets around an IPv6 literal; is_loopback does not expect them.
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
         let allowed = match url.scheme() {
             "https" => true,
             "http" => is_loopback(host),
@@ -142,13 +147,27 @@ impl Upstream {
             .await
             .map_err(|_| UpstreamError::Unavailable)?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| UpstreamError::Unavailable)?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
             return Err(UpstreamError::Unavailable);
         }
+        // Stream with a running limit, so a body without Content-Length
+        // cannot grow the buffer past the cap.
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| UpstreamError::Unavailable)?
+        {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(UpstreamError::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let bytes = body;
 
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|_| UpstreamError::Unavailable);
@@ -166,5 +185,27 @@ impl Upstream {
             }
             _ => Err(UpstreamError::Unavailable),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Upstream;
+
+    #[test]
+    fn loopback_upstreams_are_accepted_over_plain_http() {
+        for base in [
+            "http://127.0.0.1:8301",
+            "http://localhost:8301",
+            "http://[::1]:8301",
+        ] {
+            Upstream::new(base, "token").unwrap_or_else(|error| panic!("{base}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn remote_plain_http_upstream_is_refused() {
+        assert!(Upstream::new("http://memory.example.com", "token").is_err());
+        assert!(Upstream::new("http://[2001:db8::1]:8301", "token").is_err());
     }
 }
