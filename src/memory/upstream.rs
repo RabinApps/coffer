@@ -118,13 +118,12 @@ impl Upstream {
         })
     }
 
-    /// Confirms the service answers. Health needs no agent token, so this does
-    /// not touch the audit log. It still carries the Access service-token
-    /// headers, because an Access policy can cover every route.
+    /// Health verification used at startup. It carries the Access
+    /// service-token headers so a policy that protects every route cannot stop
+    /// the proxy from booting, but it does not send the agent bearer token.
     pub async fn health(&self) -> Result<()> {
         let request = self
-            .with_access_headers(self.client.get(format!("{}/v1/health", self.base)))
-            .bearer_auth(&self.token);
+            .with_access_headers(self.client.get(format!("{}/v1/health", self.base)));
         let response = request
             .send()
             .await
