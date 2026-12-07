@@ -24,6 +24,21 @@ All notable changes to this project are documented here. The format follows
 - `coffer-memory mcp` cannot read a passphrase, because stdin carries the MCP
   protocol. On an untrusted host, run MCP with `--upstream` (see Added).
 
+### Migration
+
+Follow these steps in order when upgrading from 0.3.0.
+
+1. Back up the memory database and its audit log.
+2. Key-file installs only: set `"trusted_host": true` in the memory config, then
+   run `coffer-memory --config <config> --passphrase-stdin rekey --to-passphrase`.
+   The rekey needs the current `key_file`, so it can run only while trust is on.
+3. Remove `key_file` from the memory config and delete the key file and any
+   backups of it.
+4. Set `"trusted_host"` to `false` (or remove it) in both configs, and use
+   `--openbao-token-stdin` and `--passphrase-stdin` at startup. Set `openbao_addr`
+   to an `https` address.
+5. Restart both services and confirm the `host trust posture` log line.
+
 ### Added
 
 - `coffer-memory mcp --upstream <url>` (or `COFFER_MEMORY_UPSTREAM`) runs MCP in

@@ -1,6 +1,7 @@
 use super::config::{validate_namespace, Limits};
 use super::crypto::Cipher;
 use super::guard;
+use super::server::MAX_SEARCH_SCAN;
 use anyhow::{bail, Context, Result};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use rusqlite::{
@@ -121,6 +122,10 @@ struct RawRow {
     expires_at: Option<String>,
     schema_version: i64,
 }
+
+/// Largest serialized size of one list page. Stays under the 4 MiB the MCP
+/// proxy accepts from the service, with room for the response envelope.
+const MAX_PAGE_BYTES: usize = 3 * 1024 * 1024;
 
 const SELECT_COLUMNS: &str = "id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version";
 
@@ -427,6 +432,15 @@ impl MemoryStore {
         let limit = filter.limit.clamp(1, 500);
         let offset = filter.offset.min(100_000);
         let wanted = offset + limit;
+        if wanted > MAX_SEARCH_SCAN {
+            // Past the window every caller gets the same answer. Matches may
+            // exist there, so the page is reported as truncated.
+            return Ok(SearchPage {
+                records: Vec::new(),
+                skipped: 0,
+                truncated: true,
+            });
+        }
         let now = now_string();
         {
             let conn = self.inner.conn.lock().expect("memory database poisoned");
@@ -450,6 +464,7 @@ impl MemoryStore {
         let mut skipped = 0usize;
         let mut truncated = false;
         let mut records = Vec::new();
+        let mut page_bytes = 0usize;
 
         'scan: loop {
             let remaining = scan_budget - examined;
@@ -489,6 +504,10 @@ impl MemoryStore {
                     }
                 }
                 if matched >= offset {
+                    page_bytes += serde_json::to_vec(&record).map_or(0, |bytes| bytes.len());
+                    if page_bytes > MAX_PAGE_BYTES {
+                        return invalid("list page would exceed 3 MiB; request a smaller limit");
+                    }
                     records.push(record);
                 }
                 matched += 1;
@@ -811,6 +830,8 @@ pub fn reseal_database(
     let rows = if table_exists == 0 {
         Vec::new()
     } else {
+        // A database from before schema_version existed needs the column before it is read.
+        ensure_schema_version_column(&tx).context("migrate memory database")?;
         tx.prepare(&format!("SELECT {SELECT_COLUMNS} FROM memories"))
             .context("prepare re-seal")?
             .query_map([], raw_from_row)

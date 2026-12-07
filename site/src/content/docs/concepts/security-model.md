@@ -8,8 +8,9 @@ sidebar:
 ## Guard rails
 
 - The host is untrusted by default. Coffer refuses a `token_file`, a `key_file`,
-  plain-http OpenBao on loopback, and `exec` actions, unless `trusted_host` is
-  true or the action sets `allow_on_untrusted_host`.
+  and plain-http OpenBao on loopback unless `trusted_host` is true. It refuses
+  `exec` actions unless `trusted_host` is true or the action sets
+  `allow_on_untrusted_host`, which applies only to `exec`.
 - URL placeholders cannot change the scheme, host, or port of a request.
 - `{{param.*}}` placeholders are never allowed in headers.
 - `exec` parameters are opt-in (`"allow_params": true`).

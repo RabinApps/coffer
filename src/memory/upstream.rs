@@ -147,6 +147,10 @@ impl Upstream {
             .await
             .map_err(|_| UpstreamError::Unavailable)?;
         let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            // Decided from the status alone, so a stalled body cannot keep the session open.
+            return Err(UpstreamError::Unauthorized);
+        }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)

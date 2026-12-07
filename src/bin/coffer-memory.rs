@@ -210,6 +210,11 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config_path = expand(&args.config);
+    if args.passphrase_stdin && matches!(args.command, Some(Command::HashToken)) {
+        anyhow::bail!(
+            "hash-token reads the token from stdin, so it cannot also read --passphrase-stdin"
+        );
+    }
     if args.passphrase_stdin && matches!(args.command, Some(Command::Mcp { .. })) {
         anyhow::bail!(
             "mcp cannot read a passphrase from stdin, because stdin carries the MCP protocol; \

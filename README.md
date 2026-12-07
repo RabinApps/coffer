@@ -188,8 +188,13 @@ security find-generic-password -s coffer-openbao -w \
 Coffer listens on `127.0.0.1:8300` by default. It assumes the host is untrusted:
 the OpenBao token is read from stdin and kept in memory (any source you control
 works; the macOS keychain is one example), and OpenBao must be reached over
-`https`. On a machine you control, set `"trusted_host": true` and `token_file`
-instead to start without stdin. See [Configuration](#configuration).
+`https`.
+
+The example config points at `https://bao.example.internal:8200`, not the local
+OpenBao from step 1. To use that local instance, set `openbao_addr` to
+`http://127.0.0.1:8200` and `"trusted_host": true`. Loopback http is accepted
+only with trust on. On a machine you control, `token_file` is then also allowed
+in place of stdin. See [Configuration](#configuration).
 
 ### 3. Give an agent a token
 
@@ -247,10 +252,13 @@ printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory
   On an untrusted host, add `--upstream <url>` (or `COFFER_MEMORY_UPSTREAM`). The
   MCP process then forwards every tool call to the running `serve` and never
   holds the key. The URL must be https, or http to loopback. For a remote agent,
-  put `serve` behind a Cloudflare tunnel with Cloudflare Access in front, and
-  point `--upstream` at the tunnel hostname. Access then gates the route, and
-  the agent token is still required. The tunnel's TLS ends at Cloudflare, so the
-  post-quantum hybrid group covers only the edge's leg, not the whole path.
+  put `serve` behind a Cloudflare tunnel and point `--upstream` at the tunnel
+  hostname. The MCP process cannot present Cloudflare Access credentials. It
+  calls `/v1/health` and `/v1/memories` with only the agent bearer token. So
+  Access cannot gate those paths. Either exempt them from Access, which makes the
+  agent token the only gate on them, or add Access service-token support to the
+  upstream client first. The tunnel's TLS ends at Cloudflare, so the post-quantum
+  hybrid group covers only the edge's leg, not the whole path.
 
 Generate an agent token and store only its SHA-512/256 digest:
 

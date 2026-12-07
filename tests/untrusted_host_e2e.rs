@@ -44,12 +44,9 @@ fn run_coffer(config: &Path, extra_args: &[&str], stdin: &str) -> std::process::
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // The child may exit on a config error before it reads stdin, so a broken
+    // pipe is expected. The tests assert on the exit status and stderr.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     child.wait_with_output().unwrap()
 }
 
@@ -228,11 +225,18 @@ fn reload_to_untrusted_stops_token_file_use() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let mut ready = false;
     for _ in 0..100 {
         if health_ok(port) {
+            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if !ready {
+        child.kill().ok();
+        child.wait().ok();
+        panic!("coffer did not become healthy on port {port}");
     }
 
     // Trusted: the renew route reaches OpenBao, which is unreachable, so it fails upstream.
@@ -248,10 +252,20 @@ fn reload_to_untrusted_stops_token_file_use() {
         "trusted_host": false,
         "agents": agents,
     });
-    std::fs::write(&config, serde_json::to_vec_pretty(&untrusted).unwrap()).unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    // Stage the file and rename it into place, so the server never reads a partial config.
+    let staged = dir.path().join("config.json.tmp");
+    std::fs::write(&staged, serde_json::to_vec_pretty(&untrusted).unwrap()).unwrap();
+    std::fs::rename(&staged, &config).unwrap();
 
-    let (after, _) = post(port, "/v1/token/renew", agent_token);
+    // Poll until the reload takes effect, instead of sleeping once and asking once.
+    let mut after = 0;
+    for _ in 0..100 {
+        after = post(port, "/v1/token/renew", agent_token).0;
+        if after == 500 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     child.kill().ok();
     child.wait().ok();
     assert_eq!(after, 500, "after reload, the token file must not be used");

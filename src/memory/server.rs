@@ -257,11 +257,13 @@ async fn ensure_namespace(
     Ok(())
 }
 
-/// Clamps a list request's paging so `offset + limit` stays within
+/// Applies the default and cap to a list request's limit. The offset is passed
+/// through unchanged, so HTTP and MCP return the same page. The store answers
+/// with an empty, truncated page once `offset + limit` exceeds
 /// [`MAX_SEARCH_SCAN`]. Returns `(limit, offset)`.
 fn search_window(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
     let limit = limit.unwrap_or(50).clamp(1, 500);
-    let offset = offset.unwrap_or(0).min(MAX_SEARCH_SCAN - limit);
+    let offset = offset.unwrap_or(0);
     (limit, offset)
 }
 
@@ -781,14 +783,13 @@ mod tests {
     }
 
     #[test]
-    fn search_window_caps_offset_plus_limit() {
+    fn search_window_caps_limit_and_passes_offset_through() {
         assert_eq!(search_window(None, None), (50, 0));
         assert_eq!(search_window(Some(0), None), (1, 0));
         assert_eq!(search_window(Some(9_999), None), (500, 0));
         let (limit, offset) = search_window(Some(50), Some(usize::MAX));
         assert_eq!(limit, 50);
-        assert_eq!(offset, MAX_SEARCH_SCAN - 50);
-        assert!(offset + limit <= MAX_SEARCH_SCAN);
+        assert_eq!(offset, usize::MAX);
     }
 
     #[test]

@@ -243,3 +243,20 @@ fn passphrase_is_refused_when_config_names_a_key_file() {
         .refusal("a passphrase must not be silently ignored when a key file is named");
     assert!(format!("{error:#}").contains("key_file"), "{error:#}");
 }
+
+#[test]
+fn key_file_config_is_refused_after_passphrase_rekey() {
+    let dir = TempDir::new().unwrap();
+    let key = dir.path().join("memory.key");
+    Cipher::generate_key_file(&key, false).unwrap();
+    let config = write_config(dir.path(), "config.json", true, Some(&key));
+    memory::build(&config).unwrap();
+    memory::rekey_to_passphrase(&config, PASSPHRASE).unwrap();
+
+    let error = memory::build(&config)
+        .refusal("the old key file must not open a passphrase-protected database");
+    assert!(
+        format!("{error:#}").contains("passphrase-protected"),
+        "{error:#}"
+    );
+}

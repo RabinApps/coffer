@@ -583,7 +583,7 @@ fn remote(result: std::result::Result<Value, UpstreamError>) -> Result<Value> {
 /// through and leave everything else as an internal error.
 fn classify_store_error(error: anyhow::Error) -> anyhow::Error {
     let message = error.to_string();
-    if message.starts_with("memory limit reached") {
+    if message.starts_with("memory limit reached") || message.starts_with("list page") {
         client_error(message)
     } else {
         error

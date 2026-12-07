@@ -49,13 +49,15 @@ pub fn build(config_path: &Path) -> Result<Build> {
 pub fn build_with_passphrase(config_path: &Path, passphrase: Option<&str>) -> Result<Build> {
     let config_store = Arc::new(config::MemoryConfigStore::new(config_path.to_path_buf()));
     let config = config_store.get().context("load memory configuration")?;
+    // Open the audit log first. If another service already holds it, this
+    // start must fail before any passphrase metadata is written.
+    let audit = audit::AuditLog::open(&config.audit_log)
+        .with_context(|| format!("open audit log: {}", config.audit_log.display()))?;
     let cipher = open_cipher(&config, passphrase)?;
     let store = Arc::new(
         store::MemoryStore::open(&config.db_path, cipher, config.limits.clone())
             .with_context(|| format!("open memory database: {}", config.db_path.display()))?,
     );
-    let audit = audit::AuditLog::open(&config.audit_log)
-        .with_context(|| format!("open audit log: {}", config.audit_log.display()))?;
 
     Ok(Build {
         config_store,
@@ -73,6 +75,12 @@ const PASSPHRASE_CHECK_AAD: &[u8] = b"coffer-memory/passphrase-check";
 /// and a check value, written together, and every open verifies the check.
 fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Result<crypto::Cipher> {
     if let Some(key_file) = &config.key_file {
+        if store::meta_get(&config.db_path, store::META_KDF_SALT)?.is_some() {
+            bail!(
+                "the database is passphrase-protected; remove key_file from the config and \
+                 start with --passphrase-stdin"
+            );
+        }
         if passphrase.is_some() {
             bail!(
                 "--passphrase-stdin was given, but the config names key_file: {}. \
@@ -89,6 +97,9 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
          start with --passphrase-stdin",
     )?;
     let db = &config.db_path;
+    if db.as_os_str() == ":memory:" {
+        bail!("db_path \":memory:\" cannot hold passphrase metadata; use a file path");
+    }
 
     if store::meta_get(db, store::META_KDF_SALT)?.is_none() {
         // First start. Salt and check go in one transaction. If another

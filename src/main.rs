@@ -102,9 +102,20 @@ async fn main() -> Result<()> {
 
     let state = server::AppState::new(store, token)?;
 
-    // Best-effort: renew on startup, then every 12 hours.
-    if let Err(error) = state.openbao.renew_self().await {
-        tracing::warn!(%error, "initial OpenBao token renewal failed");
+    // Best-effort: renew on startup, then every 12 hours. The config is read
+    // again here, so a reload that turned trust off cannot reach a token file.
+    match state.config.get() {
+        Ok(config) if state.openbao_allowed(&config) => {
+            if let Err(error) = state.openbao.renew_self().await {
+                tracing::warn!(%error, "initial OpenBao token renewal failed");
+            }
+        }
+        Ok(_) => tracing::error!(
+            "token file in use but trusted_host is now false; skipping startup renewal"
+        ),
+        Err(error) => {
+            tracing::error!(error = ?error, "config unreadable; skipping startup renewal")
+        }
     }
     tokio::spawn(server::renewal_loop(
         state.clone(),
