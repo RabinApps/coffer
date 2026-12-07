@@ -55,8 +55,11 @@ async fn parallel_memory_writes_keep_audit_chain_intact() {
         std::future::pending::<()>(),
     ));
 
+    // Every append runs two fsyncs under one process-wide lock, so the 200
+    // writes complete in order at disk speed. A busy CI disk can stall that
+    // well past 30 seconds; the deadline only exists so a real hang fails.
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .build()
         .unwrap();
     // Cap requests in flight so the connect burst fits the kernel accept queue.
@@ -121,21 +124,33 @@ async fn verify_during_appends_never_fails_an_intact_chain() {
     let audit = audit::AuditLog::open(&audit_path).unwrap();
 
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The verifier signals its first completed pass. Without that handshake,
+    // a loaded machine could run every append before the verifier thread is
+    // scheduled, which is not the property under test.
+    let (first_pass, verified_once) = std::sync::mpsc::channel::<()>();
     let verifier = {
         let done = done.clone();
         let path = audit_path.clone();
         std::thread::spawn(move || {
             let mut runs = 0usize;
             let mut failures = Vec::new();
+            let mut signalled = false;
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Err(error) = audit::verify(&path) {
                     failures.push(format!("{error:#}"));
                 }
                 runs += 1;
+                if !signalled {
+                    let _ = first_pass.send(());
+                    signalled = true;
+                }
             }
             (runs, failures)
         })
     };
+    verified_once
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the verifier must complete a pass before the appends start");
 
     let appends: Vec<_> = (0..WRITES)
         .map(|index| {

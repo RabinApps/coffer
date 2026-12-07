@@ -270,30 +270,59 @@ impl Drop for Broker {
     }
 }
 
+/// Starts a broker on a free port. `free_port` only reserves the port while its
+/// listener is open, so another test or another process on the machine can take
+/// it before the broker binds. A bind failure makes the child exit; that, or a
+/// health probe that never answers, retries on a fresh port instead of polling
+/// a port this broker does not own.
 #[allow(clippy::zombie_processes)]
-async fn start_broker(config_path: &FsPath, port: u16) -> Broker {
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer"))
-        .arg("--config")
-        .arg(config_path)
-        .env("RUST_LOG", "error")
-        .spawn()
-        .expect("spawn coffer");
+async fn start_broker(dir: &FsPath, mock: std::net::SocketAddr, audit: &FsPath) -> (Paths, Broker) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    for _ in 0..10 {
+        let port = free_port();
+        let (config_path, paths) = write_config(dir, mock, port, audit);
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_coffer"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("RUST_LOG", "error")
+            .spawn()
+            .expect("spawn coffer");
 
-    let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
-    for _ in 0..200 {
-        let healthy = client
-            .get(format!("{base}/v1/health"))
-            .send()
-            .await
-            .map(|response| response.status().is_success())
-            .unwrap_or(false);
-        if healthy {
-            return Broker { child, base };
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut owned = false;
+        while tokio::time::Instant::now() < deadline {
+            // A refused bind exits immediately, before the port could belong
+            // to this child.
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            let healthy = client
+                .get(format!("{base}/v1/health"))
+                .send()
+                .await
+                .map(|response| response.status().is_success())
+                .unwrap_or(false);
+            if healthy {
+                // Another broker could already own the port and answer while
+                // this child is still failing to bind, so give the child a
+                // moment to exit before trusting the probe.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                owned = child.try_wait().ok().flatten().is_none();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if owned {
+            return (paths, Broker { child, base });
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    panic!("coffer did not become healthy");
+    panic!("coffer did not become healthy on any port");
 }
 
 async fn use_action(
@@ -332,10 +361,8 @@ fn process_alive(pid: &str) -> bool {
 async fn exec_timeout_returns_error_and_kills_child() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, body) = use_action(&client, &broker.base, "example", "pid_sleep").await;
@@ -377,10 +404,8 @@ async fn exec_timeout_returns_error_and_kills_child() {
 async fn child_that_never_reads_stdin_times_out() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     // 512 KiB of stdin is far more than a pipe buffer, so the write blocks
@@ -400,10 +425,8 @@ async fn child_that_never_reads_stdin_times_out() {
 async fn huge_stdout_is_capped_and_reports_truncated() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, body) = use_action(&client, &broker.base, "example", "huge_stdout").await;
@@ -421,10 +444,8 @@ async fn huge_stdout_is_capped_and_reports_truncated() {
 async fn secret_straddling_output_cap_is_redacted() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     // The secret starts five bytes before the cap, so a cut-then-redact
@@ -445,10 +466,8 @@ async fn secret_straddling_output_cap_is_redacted() {
 async fn http_upstream_timeout_returns_error() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let started = Instant::now();
@@ -465,10 +484,8 @@ async fn http_upstream_timeout_returns_error() {
 async fn http_body_over_cap_is_truncated() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, body) = use_action(&client, &broker.base, "example", "http_big").await;
@@ -482,10 +499,8 @@ async fn http_body_over_cap_is_truncated() {
 async fn malformed_openbao_json_is_error_without_body() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -505,10 +520,8 @@ async fn malformed_openbao_json_is_error_without_body() {
 async fn non_2xx_upstream_action_sets_error_flag() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, body) = use_action(&client, &broker.base, "example", "http_500").await;
@@ -521,10 +534,8 @@ async fn non_2xx_upstream_action_sets_error_flag() {
 async fn missing_kv_field_is_error_not_empty_render() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     // The "partial" secret has no `value` field. The action must not run with
@@ -541,10 +552,8 @@ async fn missing_kv_field_is_error_not_empty_render() {
 async fn openbao_redirect_does_not_forward_token() {
     let (mock, hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     // OpenBao answers 302 to a second origin. The broker must refuse rather
@@ -566,14 +575,12 @@ async fn openbao_redirect_does_not_forward_token() {
 async fn audit_failure_refuses_request_and_runs_nothing() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     // A regular file where the audit directory should be: creating the
     // directory fails, and so does the audit write.
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "not a directory").unwrap();
     let audit = blocker.join("audit.log");
-    let (config_path, paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, body) = use_action(&client, &broker.base, "example", "touch").await;
@@ -586,10 +593,8 @@ async fn audit_failure_refuses_request_and_runs_nothing() {
 async fn denials_and_upstream_failures_are_audited_without_secrets() {
     let (mock, _hits) = start_mocks().await;
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let audit = dir.path().join("audit.log");
-    let (config_path, _paths) = write_config(dir.path(), mock, port, &audit);
-    let broker = start_broker(&config_path, port).await;
+    let (_paths, broker) = start_broker(dir.path(), mock, &audit).await;
     let client = reqwest::Client::new();
 
     let (status, _) = use_action(&client, &broker.base, "missing", "print").await;

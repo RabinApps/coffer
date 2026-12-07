@@ -23,7 +23,10 @@ const TOKEN: &str = "agent-token-alex";
 const OTHER_TOKEN: &str = "agent-token-other";
 const ROTATED_TOKEN: &str = "rotated-token-alex";
 const PROBE_ID: i64 = 999;
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-message deadline. The binary runs its tests in parallel and each test
+/// spawns child processes, so a loaded machine can delay a reply well past the
+/// sub-second times seen alone. This stays a deadline: a real hang still fails.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -168,7 +171,8 @@ struct Run {
 
 /// Run a command to completion with stdin closed. Output goes to files so a
 /// chatty process cannot block on a full pipe. A process still running after
-/// 20 seconds is killed and reported as timed out.
+/// 60 seconds is killed and reported as timed out; the deadline is generous
+/// because the suite runs tests in parallel and this is a refusal, not a wait.
 fn run(mut command: StdCommand, dir: &Path, stdin_file: Option<&Path>) -> Run {
     let n = next_n();
     let out_path = dir.join(format!("run-{n}.stdout"));
@@ -184,7 +188,7 @@ fn run(mut command: StdCommand, dir: &Path, stdin_file: Option<&Path>) -> Run {
         .spawn()
         .expect("spawn coffer-memory");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
