@@ -191,8 +191,8 @@ fn open_cipher(
 /// Moves a key-file database to passphrase protection. Every memory is
 /// re-sealed under a key derived from `passphrase`, and the metadata is
 /// written in the same transaction. The old key file is still needed for this
-/// call; keep it afterwards while any pre-rekey database backup exists, because
-/// the old key is still needed to read that backup.
+/// call; keep it afterwards, mode 600, off-host, while any pre-rekey database
+/// backup exists, because the old key is still required to read that backup.
 pub fn rekey_to_passphrase(config_path: &Path, passphrase: &str) -> Result<usize> {
     let config = config::MemoryConfigStore::new(config_path.to_path_buf())
         .get()
