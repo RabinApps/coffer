@@ -265,6 +265,7 @@ printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory
   memory routes, so apply rate limiting at the edge. The tunnel's TLS ends at
   Cloudflare, so the post-quantum hybrid group covers only the edge's leg, not
   the whole path. This tunnel setup has not been tested end to end.
+  The full setup, with the Access policies, is in [`docs/remote-access.md`](docs/remote-access.md).
 
 Generate an agent token and store only its SHA-512/256 digest:
 
