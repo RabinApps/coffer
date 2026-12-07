@@ -189,3 +189,51 @@ fn legacy_passphrase_database_without_key_source_claims_it_and_refuses_key_file(
     let error = memory::build(&keyed).refusal("key file must be refused after the claim");
     assert!(format!("{error:#}").contains("key_file"), "{error:#}");
 }
+
+#[test]
+fn writer_open_across_rekey_is_refused_on_save() {
+    let dir = TempDir::new().unwrap();
+    let key = dir.path().join("memory.key");
+    Cipher::generate_key_file(&key, false).unwrap();
+    // A key-file service keeps running, with its own audit log.
+    let running = write_config(dir.path(), "running.json", "audit-a.log", true, Some(&key));
+    let writer = memory::build(&running).unwrap();
+    writer
+        .store
+        .save("alex", &note("before", "saved under the key file"))
+        .unwrap();
+
+    // Rekey through a config with another audit log, while the writer is still up.
+    let rekey = write_config(dir.path(), "rekey.json", "audit-b.log", true, Some(&key));
+    memory::rekey_to_passphrase(&rekey, PASSPHRASE).unwrap();
+
+    // The stale writer must not seal a new row under the old key.
+    let error = writer
+        .store
+        .save("alex", &note("after", "must be refused"))
+        .expect_err("a writer opened before the rekey must not save");
+    assert!(format!("{error:#}").contains("key changed"), "{error:#}");
+
+    // A fresh passphrase service sees only the row written before the rekey.
+    let passphrase = write_config(dir.path(), "passphrase.json", "audit-c.log", false, None);
+    let fresh = memory::build_with_passphrase(&passphrase, Some(PASSPHRASE)).unwrap();
+    let page = fresh
+        .store
+        .search(
+            "alex",
+            &store::ListFilter {
+                namespace: None,
+                kind: None,
+                query: None,
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let keys: Vec<&str> = page
+        .records
+        .iter()
+        .map(|record| record.key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["before"], "the refused write must not be stored");
+}

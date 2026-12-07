@@ -138,6 +138,46 @@ struct Inner {
     conn: Mutex<Connection>,
     cipher: Cipher,
     limits: Limits,
+    /// The key source and KDF salt this process opened with. Writes check
+    /// them against the database, so a process still holding an old key
+    /// cannot write after a rekey or a key-source change.
+    epoch: KeyEpoch,
+}
+
+/// The stored key identity: the key source and the KDF salt. Both are `None`
+/// for a database that has no key metadata (tests that open with a raw cipher).
+#[derive(Debug, PartialEq, Eq)]
+struct KeyEpoch {
+    source: Option<String>,
+    salt: Option<String>,
+}
+
+/// Reads the stored key identity on `conn`. Called inside write transactions,
+/// so the check and the write see the same state.
+fn read_key_epoch(conn: &Connection) -> Result<KeyEpoch> {
+    let read = |key: &str| -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT value FROM coffer_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read key metadata")
+    };
+    Ok(KeyEpoch {
+        source: read(META_KEY_SOURCE)?,
+        salt: read(META_KDF_SALT)?,
+    })
+}
+
+/// Refuses a write when the key identity changed after this process opened the
+/// database. Such a write would be sealed under a key the stored metadata no
+/// longer describes. The caller must restart with the current key source.
+fn check_key_epoch(conn: &Connection, opened: &KeyEpoch) -> Result<()> {
+    if read_key_epoch(conn)? != *opened {
+        bail!("the memory database key changed while this service was running; restart it with the current key source");
+    }
+    Ok(())
 }
 
 impl MemoryStore {
@@ -181,6 +221,9 @@ impl MemoryStore {
         )
         .context("migrate memory database")?;
         ensure_schema_version_column(&conn).context("migrate memory database")?;
+        conn.execute_batch(META_TABLE_SQL)
+            .context("create metadata table")?;
+        let epoch = read_key_epoch(&conn)?;
 
         restrict_file(path);
 
@@ -189,6 +232,7 @@ impl MemoryStore {
                 conn: Mutex::new(conn),
                 cipher,
                 limits,
+                epoch,
             }),
         })
     }
@@ -308,6 +352,7 @@ impl MemoryStore {
 
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin memory transaction")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
         purge_expired(&tx, &now)?;
         let record = self.write_one(&tx, agent, input, &now, expires_at)?;
         tx.commit().context("commit memory")?;
@@ -328,6 +373,7 @@ impl MemoryStore {
 
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin memory batch")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
         purge_expired(&tx, &now)?;
         let mut saved = Vec::with_capacity(inputs.len());
         for (input, expires_at) in inputs.iter().zip(expiries) {
@@ -622,6 +668,7 @@ impl MemoryStore {
     pub fn migrate_legacy(&self) -> Result<usize> {
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin legacy migration")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
 
         let rows = tx
             .prepare(&format!(

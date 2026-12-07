@@ -128,9 +128,12 @@ printf '%s\n' "$PASS" | coffer-memory --config ~/.coffer/memory-config.json --pa
 
 A trusted host can still use a key file: set `trusted_host: true` and
 `key_file`, then run `coffer-memory keygen --out ~/.coffer/memory.key`. To move
-such a database to a passphrase, run `coffer-memory --passphrase-stdin rekey
---to-passphrase` once, remove `key_file`, and delete the key file and any backups
-of it.
+such a database to a passphrase, stop every `coffer-memory serve` and other
+writer on it first, then run `coffer-memory --passphrase-stdin rekey
+--to-passphrase` once. A service that is still running keeps its old key and
+refuses to write after the rekey, but stop it anyway so that no request fails
+mid-move. Then remove `key_file`, and keep the old key with the backup taken
+before the rekey, since that backup is encrypted under it.
 
 Operational rules:
 
