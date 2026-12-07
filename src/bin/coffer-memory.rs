@@ -323,6 +323,7 @@ async fn main() -> Result<()> {
                     "event": "memory_rekey",
                     "resealed": resealed,
                     "status": "ok",
+                    "next": "keep this key file, mode 600, off-host: it is required to read any pre-rekey database backup, including backups created by a separate migration procedure, which this rekey does not re-seal. Do not delete every copy of the old key while such a backup exists",
                 }))
                 .await?;
             println!(
@@ -582,6 +583,9 @@ async fn main() -> Result<()> {
                     ),
                 };
                 let upstream = memory::upstream::Upstream::with_access(&url, &token, access)?;
+                // Use the upstream request path (which carries Access service-token
+                // headers) for the startup health check too, so a policy that
+                // protects every route cannot block the proxy from starting.
                 upstream.health().await?;
                 // The service picks the acting agent from the token, so `--agent`
                 // must name the token's owner or every call would run as that owner.

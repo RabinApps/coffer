@@ -122,7 +122,9 @@ impl Upstream {
     /// not touch the audit log. It still carries the Access service-token
     /// headers, because an Access policy can cover every route.
     pub async fn health(&self) -> Result<()> {
-        let request = self.with_access_headers(self.client.get(format!("{}/v1/health", self.base)));
+        let request = self
+            .with_access_headers(self.client.get(format!("{}/v1/health", self.base)))
+            .bearer_auth(&self.token);
         let response = request
             .send()
             .await

@@ -216,4 +216,8 @@ pub fn rekey_to_passphrase(config_path: &Path, passphrase: &str) -> Result<usize
     ];
     store::reseal_database(db, &old, &new, &meta)
         .with_context(|| format!("re-seal memory database: {}", db.display()))
+    // Keep this key file, mode 600, off-host: it is required to read any
+    // pre-rekey database backup, including backups created by a separate
+    // migration procedure, which this rekey does not re-seal. Do not delete
+    // every copy of the old key while such a backup exists.
 }
