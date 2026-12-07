@@ -225,7 +225,7 @@ fn proxy_passes_refusals_through_with_their_detail() {
 }
 
 #[test]
-fn proxy_closes_session_when_service_rejects_the_token() {
+fn proxy_refuses_a_token_the_service_rejects_at_startup() {
     let dir = TempDir::new().unwrap();
     let port = free_port();
     let config = write_config(dir.path(), port);
@@ -233,16 +233,25 @@ fn proxy_closes_session_when_service_rejects_the_token() {
     let mut serve = start_serve(&config, port, dir.path());
     let upstream = format!("http://127.0.0.1:{port}");
 
-    let (responses, _) = run_mcp(
-        &upstream,
-        &wrong,
-        &[
-            call(1, "memory_list", json!({})),
-            call(2, "memory_list", json!({})),
-        ],
-    );
-    assert_eq!(responses.len(), 1, "session must end after the refusal");
-    assert_eq!(responses[0]["error"]["code"], -32001);
+    // The identity check runs before any tool call, so the process exits with
+    // the refusal and no JSON-RPC session starts.
+    let output = Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
+        .args([
+            "--config",
+            "/nonexistent/memory.json",
+            "mcp",
+            "--agent",
+            "alex",
+        ])
+        .arg("--token-file")
+        .arg(&wrong)
+        .args(["--upstream", &upstream])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("refused"), "{stderr}");
 
     serve.kill().ok();
     serve.wait().ok();

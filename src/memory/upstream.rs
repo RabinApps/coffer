@@ -107,6 +107,17 @@ impl Upstream {
         Ok(())
     }
 
+    /// Asks the service which agent the token belongs to. Fails with
+    /// `Unavailable` if the reply has no `agent` string.
+    pub async fn whoami(&self) -> Result<String, UpstreamError> {
+        let request = self.client.get(format!("{}/v1/whoami", self.base));
+        let body = self.send(request).await?;
+        body.get("agent")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or(UpstreamError::Unavailable)
+    }
+
     pub async fn save(&self, input: &Value) -> Result<Value, UpstreamError> {
         let request = self
             .client

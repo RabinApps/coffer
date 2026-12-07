@@ -285,6 +285,23 @@ fn front_end_of(headers: &HeaderMap) -> &'static str {
     }
 }
 
+/// Names the agent that owns the bearer token. The MCP proxy calls this at
+/// startup to check its `--agent` label against the token. It reads identity
+/// only, so it writes no audit line, and it never logs the token.
+pub async fn whoami(
+    State(state): State<MemoryState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let config = state
+        .config
+        .get()
+        .map_err(|error| internal("load memory config", &error))?;
+    match authenticate(&config, &headers) {
+        Some((name, _)) => Ok(Json(json!({ "agent": name }))),
+        None => Err(ApiError::unauthorized()),
+    }
+}
+
 pub async fn list(
     State(state): State<MemoryState>,
     headers: HeaderMap,
@@ -527,6 +544,7 @@ pub struct ListParams {
 fn router(state: MemoryState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/whoami", get(whoami))
         .route("/v1/memories", get(list).post(save))
         .route("/v1/memories/{id}", get(get_one).delete(forget))
         .layer(DefaultBodyLimit::max(256 * 1024))

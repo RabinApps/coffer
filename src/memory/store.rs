@@ -431,8 +431,7 @@ impl MemoryStore {
     pub fn search(&self, agent: &str, filter: &ListFilter) -> Result<SearchPage> {
         let limit = filter.limit.clamp(1, 500);
         let offset = filter.offset.min(100_000);
-        let wanted = offset + limit;
-        if wanted > MAX_SEARCH_SCAN {
+        if offset >= MAX_SEARCH_SCAN {
             // Past the window every caller gets the same answer. Matches may
             // exist there, so the page is reported as truncated.
             return Ok(SearchPage {
@@ -441,6 +440,9 @@ impl MemoryStore {
                 truncated: true,
             });
         }
+        // A page that straddles the window end is served up to the window
+        // edge, and reported as truncated because matches may lie beyond it.
+        let (wanted, clipped) = window_end(offset, limit);
         let now = now_string();
         {
             let conn = self.inner.conn.lock().expect("memory database poisoned");
@@ -527,6 +529,7 @@ impl MemoryStore {
                 "memory search reached limits.scan_limit; results may be incomplete"
             );
         }
+        truncated |= clipped;
         Ok(SearchPage {
             records,
             skipped,
@@ -947,6 +950,17 @@ fn ensure_schema_version_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Return the exclusive end of a search window, clipped to `MAX_SEARCH_SCAN`,
+/// and whether the requested end was clipped.
+fn window_end(offset: usize, limit: usize) -> (usize, bool) {
+    let requested = offset.saturating_add(limit);
+    if requested > MAX_SEARCH_SCAN {
+        (MAX_SEARCH_SCAN, true)
+    } else {
+        (requested, false)
+    }
+}
+
 fn matches_needle(record: &MemoryRecord, needle: &str) -> bool {
     let mut haystack = format!(
         "{} {} {}",
@@ -1230,6 +1244,17 @@ mod tests {
         // incomplete rather than being shown an empty, complete-looking page.
         assert!(page.records.is_empty());
         assert!(page.truncated);
+    }
+
+    #[test]
+    fn window_end_clips_to_scan_window() {
+        assert_eq!(window_end(0, 50), (50, false));
+        assert_eq!(window_end(9950, 100), (MAX_SEARCH_SCAN, true));
+        assert_eq!(window_end(9950, 50), (MAX_SEARCH_SCAN, false));
+        // At or past the window the end is not beyond the offset, so the page
+        // is empty; search() returns early for this case.
+        assert_eq!(window_end(10_000, 50), (MAX_SEARCH_SCAN, true));
+        assert_eq!(window_end(usize::MAX, 500), (MAX_SEARCH_SCAN, true));
     }
 
     #[test]

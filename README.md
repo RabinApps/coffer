@@ -253,12 +253,14 @@ printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory
   MCP process then forwards every tool call to the running `serve` and never
   holds the key. The URL must be https, or http to loopback. For a remote agent,
   put `serve` behind a Cloudflare tunnel and point `--upstream` at the tunnel
-  hostname. The MCP process cannot present Cloudflare Access credentials. It
-  calls `/v1/health` and `/v1/memories` with only the agent bearer token. So
-  Access cannot gate those paths. Either exempt them from Access, which makes the
-  agent token the only gate on them, or add Access service-token support to the
-  upstream client first. The tunnel's TLS ends at Cloudflare, so the post-quantum
-  hybrid group covers only the edge's leg, not the whole path.
+  hostname. `/v1/health` is unauthenticated, and the proxy sends no token to it.
+  `/v1/memories` and `/v1/memories/{id}` require an agent bearer token. The MCP
+  process cannot present Cloudflare Access credentials, so Access must exempt
+  every path it calls: `/v1/health`, `/v1/memories`, and `/v1/memories/{id}` (the
+  id path is a prefix match). The bearer token is then the only gate on the
+  memory routes, so apply rate limiting at the edge. The tunnel's TLS ends at
+  Cloudflare, so the post-quantum hybrid group covers only the edge's leg, not
+  the whole path. This tunnel setup has not been tested end to end.
 
 Generate an agent token and store only its SHA-512/256 digest:
 

@@ -545,6 +545,13 @@ async fn main() -> Result<()> {
             if let Some(url) = upstream {
                 let upstream = memory::upstream::Upstream::new(&url, &token)?;
                 upstream.health().await?;
+                // The service picks the acting agent from the token, so `--agent`
+                // must name the token's owner or every call would run as that owner.
+                // UpstreamError::Unauthorized displays as "agent token refused by the memory service".
+                let token_agent = upstream.whoami().await?;
+                if token_agent != agent {
+                    anyhow::bail!("token belongs to agent {token_agent}, not --agent {agent}");
+                }
                 return McpServer::proxy(agent, &token, upstream).run().await;
             }
             let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
