@@ -146,28 +146,50 @@ struct Inner {
 
 /// The stored key identity: the key source and the KDF salt. Both are `None`
 /// for a database that has no key metadata (tests that open with a raw cipher).
-#[derive(Debug, PartialEq, Eq)]
-struct KeyEpoch {
+/// A store is bound to the epoch its cipher was chosen under, so a change
+/// between choosing the cipher and opening the store is caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEpoch {
     source: Option<String>,
     salt: Option<String>,
 }
 
-/// Reads the stored key identity on `conn`. Called inside write transactions,
-/// so the check and the write see the same state.
+impl KeyEpoch {
+    /// The KDF salt in this epoch, when the database is passphrase-protected.
+    pub fn salt(&self) -> Option<&str> {
+        self.salt.as_deref()
+    }
+}
+
+/// Reads the stored key identity on `conn` in one statement, so both values
+/// come from the same snapshot.
 fn read_key_epoch(conn: &Connection) -> Result<KeyEpoch> {
-    let read = |key: &str| -> Result<Option<String>> {
-        conn.query_row(
-            "SELECT value FROM coffer_meta WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("read key metadata")
+    let mut statement = conn
+        .prepare("SELECT key, value FROM coffer_meta WHERE key IN (?1, ?2)")
+        .context("prepare key metadata read")?;
+    let rows = statement
+        .query_map(params![META_KEY_SOURCE, META_KDF_SALT], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .context("read key metadata")?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .context("read key metadata")?;
+    let find = |key: &str| {
+        rows.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
     };
     Ok(KeyEpoch {
-        source: read(META_KEY_SOURCE)?,
-        salt: read(META_KDF_SALT)?,
+        source: find(META_KEY_SOURCE),
+        salt: find(META_KDF_SALT),
     })
+}
+
+/// Reads the key identity of the database at `path`. Used when choosing a
+/// cipher, so the cipher and the epoch are taken from one snapshot.
+pub fn read_key_epoch_at(path: &Path) -> Result<KeyEpoch> {
+    let conn = open_meta_connection(path)?;
+    read_key_epoch(&conn)
 }
 
 /// Refuses a write when the key identity changed after this process opened the
@@ -182,6 +204,26 @@ fn check_key_epoch(conn: &Connection, opened: &KeyEpoch) -> Result<()> {
 
 impl MemoryStore {
     pub fn open(path: &Path, cipher: Cipher, limits: Limits) -> Result<Self> {
+        Self::open_inner(path, cipher, limits, None)
+    }
+
+    /// Opens a store bound to the `epoch` its cipher was chosen under. Writes
+    /// are refused if the database's key identity has changed since.
+    pub fn open_bound(
+        path: &Path,
+        cipher: Cipher,
+        limits: Limits,
+        epoch: KeyEpoch,
+    ) -> Result<Self> {
+        Self::open_inner(path, cipher, limits, Some(epoch))
+    }
+
+    fn open_inner(
+        path: &Path,
+        cipher: Cipher,
+        limits: Limits,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -223,7 +265,10 @@ impl MemoryStore {
         ensure_schema_version_column(&conn).context("migrate memory database")?;
         conn.execute_batch(META_TABLE_SQL)
             .context("create metadata table")?;
-        let epoch = read_key_epoch(&conn)?;
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => read_key_epoch(&conn)?,
+        };
 
         restrict_file(path);
 
@@ -826,11 +871,13 @@ pub fn meta_get(path: &Path, key: &str) -> Result<Option<String>> {
 /// cannot claim a database that has a passphrase salt, since rekey is the only
 /// supported way from key file to passphrase. Init writes the salt, check and
 /// source together, so a crash cannot leave one without the others.
+/// Binds the database to `source` and writes `meta`, in one transaction.
+/// Returns the key identity read inside that transaction, after the writes.
 pub fn meta_claim_key_source(
     path: &Path,
     source: KeySource,
     meta: &[(&str, String)],
-) -> Result<()> {
+) -> Result<KeyEpoch> {
     let mut conn = open_meta_connection(path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -880,8 +927,9 @@ pub fn meta_claim_key_source(
         params![META_KEY_SOURCE, source.as_str()],
     )
     .context("write key source")?;
+    let epoch = read_key_epoch(&tx)?;
     tx.commit().context("commit key source claim")?;
-    Ok(())
+    Ok(epoch)
 }
 
 /// Stores a metadata value only if none exists yet. Returns whether it wrote.

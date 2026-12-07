@@ -237,3 +237,33 @@ fn writer_open_across_rekey_is_refused_on_save() {
         .collect();
     assert_eq!(keys, vec!["before"], "the refused write must not be stored");
 }
+
+#[test]
+fn rekey_between_cipher_choice_and_store_open_is_refused_on_save() {
+    let dir = TempDir::new().unwrap();
+    let key = dir.path().join("memory.key");
+    Cipher::generate_key_file(&key, false).unwrap();
+    let running = write_config(dir.path(), "running.json", "audit-a.log", true, Some(&key));
+    drop(memory::build(&running).unwrap());
+    let db = dir.path().join("memory.db");
+
+    // The cipher and its epoch are chosen together, as at startup.
+    let epoch = store::meta_claim_key_source(&db, store::KeySource::KeyFile, &[]).unwrap();
+
+    // A rekey commits before the store opens. Its audit log differs.
+    let rekey = write_config(dir.path(), "rekey.json", "audit-b.log", true, Some(&key));
+    memory::rekey_to_passphrase(&rekey, PASSPHRASE).unwrap();
+
+    // The store is bound to the epoch chosen before the rekey, so it must refuse writes.
+    let stale = store::MemoryStore::open_bound(
+        &db,
+        Cipher::load(&key).unwrap(),
+        coffer::memory::config::Limits::default(),
+        epoch,
+    )
+    .unwrap();
+    let error = stale
+        .save("alex", &note("late", "must be refused"))
+        .expect_err("a store bound to the old key epoch must not write");
+    assert!(format!("{error:#}").contains("key changed"), "{error:#}");
+}

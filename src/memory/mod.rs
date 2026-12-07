@@ -53,9 +53,9 @@ pub fn build_with_passphrase(config_path: &Path, passphrase: Option<&str>) -> Re
     // start must fail before any passphrase metadata is written.
     let audit = audit::AuditLog::open(&config.audit_log)
         .with_context(|| format!("open audit log: {}", config.audit_log.display()))?;
-    let cipher = open_cipher(&config, passphrase)?;
+    let (cipher, epoch) = open_cipher(&config, passphrase)?;
     let store = Arc::new(
-        store::MemoryStore::open(&config.db_path, cipher, config.limits.clone())
+        store::MemoryStore::open_bound(&config.db_path, cipher, config.limits.clone(), epoch)
             .with_context(|| format!("open memory database: {}", config.db_path.display()))?,
     );
 
@@ -73,7 +73,10 @@ const PASSPHRASE_CHECK_AAD: &[u8] = b"coffer-memory/passphrase-check";
 /// Chooses the encryption key. A key file is used only if the config names
 /// one. Otherwise the passphrase derives the key. The database stores a salt
 /// and a check value, written together, and every open verifies the check.
-fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Result<crypto::Cipher> {
+fn open_cipher(
+    config: &config::MemoryConfig,
+    passphrase: Option<&str>,
+) -> Result<(crypto::Cipher, store::KeyEpoch)> {
     if let Some(key_file) = &config.key_file {
         if store::meta_get(&config.db_path, store::META_KDF_SALT)?.is_some() {
             bail!(
@@ -92,9 +95,11 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
         let cipher = crypto::Cipher::load(key_file)
             .with_context(|| format!("load key file: {}", key_file.display()))?;
         // Bind the database to the key file. Refused if a passphrase already
-        // owns it, even when a different audit log let this start proceed.
-        store::meta_claim_key_source(&config.db_path, store::KeySource::KeyFile, &[])?;
-        return Ok(cipher);
+        // owns it, even when a different audit log let this start proceed. The
+        // epoch comes from the same transaction, so a rekey after this point
+        // makes the store refuse writes.
+        let epoch = store::meta_claim_key_source(&config.db_path, store::KeySource::KeyFile, &[])?;
+        return Ok((cipher, epoch));
     }
     let passphrase = passphrase.context(
         "no encryption key: this host is untrusted, so the key comes from a passphrase; \
@@ -130,8 +135,12 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
     }
 
     // Read back what is stored, whoever wrote it, and derive from that salt.
-    let salt_encoded =
-        store::meta_get(db, store::META_KDF_SALT)?.context("KDF salt missing from database")?;
+    // The salt and the key source come from one snapshot.
+    let epoch = store::read_key_epoch_at(db)?;
+    let salt_encoded = epoch
+        .salt()
+        .context("KDF salt missing from database")?
+        .to_string();
     let salt = STANDARD
         .decode(salt_encoded)
         .context("decode KDF salt in database")?;
@@ -165,8 +174,8 @@ fn open_cipher(config: &config::MemoryConfig, passphrase: Option<&str>) -> Resul
     // A passphrase database from before key_source existed has a salt but no
     // source row. Now that the check has verified, record it, so a key file
     // cannot later open this database.
-    store::meta_claim_key_source(db, store::KeySource::Passphrase, &[])?;
-    Ok(cipher)
+    let epoch = store::meta_claim_key_source(db, store::KeySource::Passphrase, &[])?;
+    Ok((cipher, epoch))
 }
 
 /// Moves a key-file database to passphrase protection. Every memory is
