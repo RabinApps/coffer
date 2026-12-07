@@ -51,10 +51,28 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8301/v1/whoami   # exp
 requires an agent token. A 404 means the service is an older build.
 
 **Keep the service running.** A service started in a terminal stops when the
-terminal closes. A launchd agent can restart it, but the agent must then get
-the passphrase from somewhere other than its plist. The plist must not hold the
-passphrase in plain text. Decide how the passphrase reaches the process before
-you load the agent.
+terminal closes. Two options:
+
+- **Terminal.** Keep the command above running in a terminal you leave open.
+  The passphrase is typed each time, and it is held only by the running process.
+- **launchd with the login keychain.** `scripts/coffer-memory-serve.sh` reads the
+  passphrase from the keychain and starts `serve`. A launch agent can then run
+  it at login and restart it on failure. This is convenient, with a real cost:
+  the passphrase is then stored on this host, and any process running as your
+  user can read it once the keychain is unlocked. The database is protected at
+  rest by the passphrase, so a host compromise that reads the keychain also
+  unlocks the memories. This is the trade-off the untrusted-host design
+  avoids. Use it only if you accept that.
+
+To use the keychain option, add the passphrase once in a terminal:
+
+```bash
+security add-generic-password -s coffer-memory -a coffer-memory -w
+```
+
+The command prompts for the passphrase. Then point the launch agent's
+`ProgramArguments` at `scripts/coffer-memory-serve.sh`, and load it. Keep the
+plist free of the passphrase.
 
 ## 2. Host: tunnel to the service
 
