@@ -277,6 +277,7 @@ pub async fn run_exec(
         stdin,
         allow_params,
         timeout,
+        ..
     } = action
     else {
         return Err(ActionFailure::failed("invalid_action"));
@@ -421,6 +422,7 @@ mod tests {
             stdin: None,
             allow_params: false,
             timeout: 0.5,
+            allow_on_untrusted_host: false,
         };
         let redactor = Redactor::from_fields(&BTreeMap::new());
 
@@ -450,6 +452,7 @@ mod tests {
     fn config_with_secret_and_param_in_one_exec_action_fails_to_load() {
         let dir = tempfile::TempDir::new().unwrap();
         let config = json!({
+            "trusted_host": true,
             "token_file": dir.path().join("token").display().to_string(),
             "audit_log": dir.path().join("audit.log").display().to_string(),
             "agents": {
@@ -510,6 +513,7 @@ mod tests {
             stdin: Some("{{ value }}".to_string()),
             allow_params: false,
             timeout: 5.0,
+            allow_on_untrusted_host: false,
         };
         assert_eq!(
             exposed_fields(&exec),

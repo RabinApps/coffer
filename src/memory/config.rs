@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 pub const SUPPORTED_SUITE: &str = "aes-256-gcm";
 /// Largest allowed `limits.max_value_bytes` (1 MiB).
@@ -112,6 +111,26 @@ pub struct MemoryAgent {
     pub namespaces: Vec<String>,
 }
 
+fn default_passphrase_field() -> String {
+    "passphrase".to_string()
+}
+
+/// Where the memory passphrase comes from at startup: one field of an OpenBao
+/// KV v2 secret. The OpenBao token that reads it is given on stdin with
+/// `--openbao-token-stdin`, held in memory only, and never written to disk.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassphraseOpenBao {
+    /// Base URL of OpenBao. https is required unless `trusted_host` is true and
+    /// the address is loopback.
+    pub addr: String,
+    /// KV v2 read path, for example `secret/data/coffer/memory`.
+    pub path: String,
+    /// The field in the secret's data that holds the passphrase.
+    #[serde(default = "default_passphrase_field")]
+    pub field: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
@@ -120,8 +139,12 @@ pub struct MemoryConfig {
     #[serde(default = "default_port")]
     pub port: u16,
     pub db_path: PathBuf,
-    /// 32-byte key file. Generate it with `coffer-memory keygen`.
-    pub key_file: PathBuf,
+    /// 32-byte key file, made with `coffer-memory keygen`. Only honoured when
+    /// `trusted_host` is true: a key file on the same host as the database
+    /// lets anyone with host access read every value. When it is absent, the
+    /// key is derived from a passphrase given at startup (`--passphrase-stdin`).
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
     /// Hash-chained audit log. Required: the service refuses to run without it.
     pub audit_log: PathBuf,
     #[serde(default)]
@@ -133,6 +156,15 @@ pub struct MemoryConfig {
     /// Refuse to bind a non-loopback address unless this is explicitly set.
     #[serde(default)]
     pub allow_remote: bool,
+    /// The service assumes the machine it runs on is hostile unless this is
+    /// true. When false, `key_file` is refused and the encryption key must come
+    /// from a passphrase at startup, so the host never holds it.
+    #[serde(default)]
+    pub trusted_host: bool,
+    /// Fetch the passphrase from OpenBao at startup instead of stdin. Requires
+    /// `--openbao-token-stdin`. Cannot be combined with `key_file`.
+    #[serde(default)]
+    pub passphrase_openbao: Option<PassphraseOpenBao>,
     /// Serve HTTPS with a hybrid post-quantum key exchange instead of plain HTTP.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -177,6 +209,21 @@ impl MemoryConfig {
                 self.limits.scan_limit
             );
         }
+        if let Some(source) = &self.passphrase_openbao {
+            if self.key_file.is_some() {
+                bail!(
+                    "passphrase_openbao and key_file are both set; the key is either a key \
+                     file or an OpenBao passphrase, not both"
+                );
+            }
+            validate_openbao_source(source, self.trusted_host)?;
+        }
+        if self.key_file.is_some() && !self.trusted_host {
+            bail!(
+                "key_file keeps the encryption key on this host; remove it and use a passphrase \
+                 (--passphrase-stdin), or set trusted_host to true"
+            );
+        }
         if !self.allow_remote && !is_loopback(&self.listen) {
             bail!(
                 "listen is {:?} but allow_remote is false; bind 127.0.0.1 or set allow_remote",
@@ -212,6 +259,51 @@ impl MemoryConfig {
         }
         Ok(())
     }
+}
+
+/// Checks the OpenBao passphrase source. The address follows the same rule as
+/// Coffer's `openbao_addr`: https, or plain http to loopback on a trusted host.
+/// The path must be a KV v2 data path with plain segments, so it cannot be
+/// steered with `..`, a query, or percent-encoding.
+pub fn validate_openbao_source(source: &PassphraseOpenBao, trusted_host: bool) -> Result<()> {
+    let url =
+        url::Url::parse(&source.addr).context("passphrase_openbao.addr is not a valid URL")?;
+    // Url keeps the brackets around an IPv6 literal; is_loopback does not expect them.
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let plain_loopback = trusted_host && url.scheme() == "http" && is_loopback(host);
+    if url.scheme() != "https" && !plain_loopback {
+        bail!(
+            "passphrase_openbao.addr must use https (plain http is allowed only for loopback, \
+             and only while trusted_host is true)"
+        );
+    }
+    if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() {
+        bail!("passphrase_openbao.addr must be a bare base URL");
+    }
+    let rest = source
+        .path
+        .strip_prefix("secret/data/")
+        .context("passphrase_openbao.path must start with secret/data/ (a KV v2 read path)")?;
+    if rest.is_empty() {
+        bail!("passphrase_openbao.path must name a secret below secret/data/");
+    }
+    for segment in rest.split('/') {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            bail!("passphrase_openbao.path has a segment that is empty or not allowed");
+        }
+    }
+    if source.field.is_empty() {
+        bail!("passphrase_openbao.field cannot be empty");
+    }
+    Ok(())
 }
 
 /// Checks that the TLS files exist, are readable, and that the key is private.
@@ -264,7 +356,10 @@ pub fn validate_namespace(namespace: &str) -> Result<()> {
 /// operator can add an agent without restarting the service.
 pub struct MemoryConfigStore {
     path: PathBuf,
-    cache: Mutex<Option<(SystemTime, Arc<MemoryConfig>)>>,
+    /// The last raw text that parsed, with its config. Compared by content, not
+    /// mtime: a rewrite in the same timestamp tick must still take effect,
+    /// because the trust flags depend on it.
+    cache: Mutex<Option<(String, Arc<MemoryConfig>)>>,
 }
 
 impl MemoryConfigStore {
@@ -276,28 +371,24 @@ impl MemoryConfigStore {
     }
 
     pub fn get(&self) -> Result<Arc<MemoryConfig>> {
-        let metadata = std::fs::metadata(&self.path)
-            .with_context(|| format!("read config metadata: {}", self.path.display()))?;
-        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
+        let raw = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("read config: {}", self.path.display()))?;
         {
             let guard = self.cache.lock().expect("config cache poisoned");
-            if let Some((cached_mtime, config)) = guard.as_ref() {
-                if *cached_mtime == mtime {
+            if let Some((cached_raw, config)) = guard.as_ref() {
+                if *cached_raw == raw {
                     return Ok(config.clone());
                 }
             }
         }
 
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("read config: {}", self.path.display()))?;
         let config: MemoryConfig =
             serde_json::from_str(&raw).context("parse memory config JSON")?;
         config.validate()?;
         let config = Arc::new(config);
 
         let mut guard = self.cache.lock().expect("config cache poisoned");
-        *guard = Some((mtime, config.clone()));
+        *guard = Some((raw, config.clone()));
         Ok(config)
     }
 }
@@ -311,7 +402,7 @@ mod tests {
             listen: "127.0.0.1".to_string(),
             port: 8301,
             db_path: "/tmp/memory.db".into(),
-            key_file: "/tmp/memory.key".into(),
+            key_file: Some("/tmp/memory.key".into()),
             audit_log: "/tmp/memory-audit.log".into(),
             crypto: CryptoConfig::default(),
             limits: Limits::default(),
@@ -323,8 +414,66 @@ mod tests {
                 },
             )]),
             allow_remote: false,
+            trusted_host: true,
+            passphrase_openbao: None,
             tls: None,
         }
+    }
+
+    fn source(addr: &str, path: &str) -> PassphraseOpenBao {
+        PassphraseOpenBao {
+            addr: addr.to_string(),
+            path: path.to_string(),
+            field: default_passphrase_field(),
+        }
+    }
+
+    #[test]
+    fn openbao_source_requires_https_unless_trusted_loopback() {
+        let path = "secret/data/coffer/memory";
+        assert!(validate_openbao_source(&source("https://bao.example.com", path), false).is_ok());
+        assert!(validate_openbao_source(&source("http://127.0.0.1:8200", path), true).is_ok());
+        assert!(validate_openbao_source(&source("http://[::1]:8200", path), true).is_ok());
+        assert!(validate_openbao_source(&source("http://127.0.0.1:8200", path), false).is_err());
+        assert!(validate_openbao_source(&source("http://bao.internal", path), true).is_err());
+        assert!(validate_openbao_source(&source("not a url", path), true).is_err());
+    }
+
+    #[test]
+    fn openbao_source_path_must_be_a_plain_kv_v2_read_path() {
+        let addr = "https://bao.example.com";
+        for bad in [
+            "coffer/memory",
+            "secret/data/",
+            "secret/data/../sys/policies",
+            "secret/data/a//b",
+            "secret/data/a?x=1",
+            "secret/data/%2e%2e",
+        ] {
+            assert!(
+                validate_openbao_source(&source(addr, bad), false).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        assert!(validate_openbao_source(&source(addr, "secret/data/a/b-c_d"), false).is_ok());
+    }
+
+    #[test]
+    fn openbao_source_refuses_an_empty_field() {
+        let mut empty = source("https://bao.example.com", "secret/data/coffer/memory");
+        empty.field = String::new();
+        assert!(validate_openbao_source(&empty, false).is_err());
+    }
+
+    #[test]
+    fn openbao_source_and_key_file_cannot_both_be_set() {
+        let mut both = config();
+        both.passphrase_openbao = Some(source(
+            "https://bao.example.com",
+            "secret/data/coffer/memory",
+        ));
+        let error = both.validate().unwrap_err().to_string();
+        assert!(error.contains("both set"), "{error}");
     }
 
     #[test]

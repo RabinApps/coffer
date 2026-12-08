@@ -181,10 +181,20 @@ bao kv put secret/agents/hermes/github \
 cargo build --release
 cp config.example.json config.json
 $EDITOR config.json          # replace token_sha256, paths, and actions
-./target/release/coffer --config config.json
+security find-generic-password -s coffer-openbao -w \
+  | ./target/release/coffer --config config.json --openbao-token-stdin
 ```
 
-Coffer listens on `127.0.0.1:8300` by default.
+Coffer listens on `127.0.0.1:8300` by default. It assumes the host is untrusted:
+the OpenBao token is read from stdin and kept in memory (any source you control
+works; the macOS keychain is one example), and OpenBao must be reached over
+`https`.
+
+The example config points at `https://bao.example.internal:8200`, not the local
+OpenBao from step 1. To use that local instance, set `openbao_addr` to
+`http://127.0.0.1:8200` and `"trusted_host": true`. Loopback http is accepted
+only with trust on. On a machine you control, `token_file` is then also allowed
+in place of stdin. See [Configuration](#configuration).
 
 ### 3. Give an agent a token
 
@@ -231,14 +241,36 @@ cargo build --release
 cp config.memory.example.json ~/.coffer/memory-config.json
 $EDITOR ~/.coffer/memory-config.json     # replace the token hash and paths
 
-./target/release/coffer-memory keygen --out ~/.coffer/memory.key
-./target/release/coffer-memory --config ~/.coffer/memory-config.json
+read -rs PASS                 # type the passphrase (12+ characters); nothing is echoed
+printf '%s\n' "$PASS" | ./target/release/coffer-memory --config ~/.coffer/memory-config.json --passphrase-stdin serve
 ```
+
+To run unattended, store the passphrase in OpenBao and set `passphrase_openbao`
+in the config. `serve` then fetches it at startup with `--openbao-token-stdin`.
+See [`docs/remote-access.md`](docs/remote-access.md) for the setup and revocation.
 
 `coffer-memory` exposes:
 
 - HTTP on `127.0.0.1:8301` (`/v1/memories`, `/v1/memories/{id}`, `/v1/health`);
 - MCP over stdio: `coffer-memory mcp --agent hermes --token-file <path>` (or `COFFER_MEMORY_TOKEN=...`).
+  On an untrusted host, add `--upstream <url>` (or `COFFER_MEMORY_UPSTREAM`). The
+  MCP process then forwards every tool call to the running `serve` and never
+  holds the key. The URL must be https, or http to loopback. For a remote agent,
+  put `serve` behind a Cloudflare tunnel and point `--upstream` at the tunnel
+  hostname. To pass a Cloudflare Access policy, create a service token and set
+  `COFFER_MEMORY_ACCESS_CLIENT_ID` and `COFFER_MEMORY_ACCESS_CLIENT_SECRET` in the
+  MCP process's environment, both or neither. The proxy then sends them as
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request,
+  including the startup `/v1/health` and `/v1/whoami` checks, so Access can
+  guard every route without a path bypass. `/v1/health` is unauthenticated,
+  and the proxy sends no agent token to it. `/v1/whoami`, `/v1/memories` and
+  `/v1/memories/{id}` require an agent bearer token. If you cannot use a service
+  token, exempting the API paths is the remaining option; the bearer token is
+  then the only gate on those routes, so apply rate limiting at the edge. The
+  tunnel's TLS ends at
+  Cloudflare, so the post-quantum hybrid group covers only the edge's leg, not
+  the whole path. This tunnel setup has not been tested end to end.
+  The full setup, with the Access policies, is in [`docs/remote-access.md`](docs/remote-access.md).
 
 Generate an agent token and store only its SHA-512/256 digest:
 
@@ -289,15 +321,16 @@ See [`config.example.json`](config.example.json). Key fields:
 | Field | Meaning |
 | --- | --- |
 | `listen`, `port` | Bind address (default `127.0.0.1:8300`). |
-| `openbao_addr` | OpenBao API base URL. Must be `https` unless it is a loopback address. Redirects are not followed. |
-| `token_file` | File containing Coffer's read-only OpenBao token. |
+| `trusted_host` | Default `false`: the host is untrusted. `true` allows `token_file`, plain http on loopback, and `exec` actions. |
+| `openbao_addr` | OpenBao API base URL. Must be `https`, except plain http on loopback when `trusted_host` is `true`. Redirects are not followed. |
+| `token_file` | Trusted hosts only. A plaintext file with Coffer's read-only OpenBao token. Otherwise pass the token with `--openbao-token-stdin`. |
 | `audit_log` | Required JSON-lines audit path (created `0600`). A request is refused if its audit event cannot be written. |
 | `agents.<name>.token_sha256` | SHA-256 of the agent's Coffer token. |
 | `secrets.<name>.path` | KV v2 path, must start with `secret/data/agents/`. |
 | `secrets.<name>.account` | Non-secret account label for memory. |
 | `secrets.<name>.aliases` | Stable alternative names for memory. |
 | `secrets.<name>.tags` | Free-form labels. |
-| `actions.<name>.type` | `http` or `exec`. |
+| `actions.<name>.type` | `http` or `exec`. `exec` needs `trusted_host`, or `allow_on_untrusted_host: true` on that action. |
 
 Memory configuration is separate; see
 [`config.memory.example.json`](config.memory.example.json):
@@ -305,8 +338,10 @@ Memory configuration is separate; see
 | Field | Meaning |
 | --- | --- |
 | `listen`, `port` | Bind address (default `127.0.0.1:8301`). |
+| `trusted_host` | Default `false`. `true` allows `key_file`. |
 | `db_path` | SQLite database path (created `0600`). |
-| `key_file` | 32-byte key file from `coffer-memory keygen`. |
+| `key_file` | Trusted hosts only. 32-byte key file from `coffer-memory keygen`. Otherwise the key comes from a passphrase on stdin (`--passphrase-stdin`). |
+| `passphrase_openbao` | Optional. `{addr, path, field}` names a KV v2 field that holds the passphrase, read at startup with `--openbao-token-stdin`. Refused with `key_file`. `addr` must be https unless `trusted_host` is true and it is loopback. |
 | `audit_log` | Required SHA-512 hash-chained JSON-lines path. Carries an anchor; see `coffer-memory audit verify` and `seal`. |
 | `crypto.algorithm` | Must be `aes-256-gcm`. The suite is versioned in every ciphertext. |
 | `limits.max_value_bytes` | Maximum serialized value size (default 64 KiB). |

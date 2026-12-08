@@ -23,7 +23,10 @@ const TOKEN: &str = "agent-token-alex";
 const OTHER_TOKEN: &str = "agent-token-other";
 const ROTATED_TOKEN: &str = "rotated-token-alex";
 const PROBE_ID: i64 = 999;
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-message deadline. The binary runs its tests in parallel and each test
+/// spawns child processes, so a loaded machine can delay a reply well past the
+/// sub-second times seen alone. This stays a deadline: a real hang still fails.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,6 +78,7 @@ impl Fixture {
             "listen": "127.0.0.1",
             "port": 8301,
             "db_path": self.path("memory.db"),
+            "trusted_host": true,
             "key_file": self.key,
             "audit_log": self.path("audit.log"),
             "crypto": { "algorithm": "aes-256-gcm" },
@@ -167,7 +171,8 @@ struct Run {
 
 /// Run a command to completion with stdin closed. Output goes to files so a
 /// chatty process cannot block on a full pipe. A process still running after
-/// 20 seconds is killed and reported as timed out.
+/// 60 seconds is killed and reported as timed out; the deadline is generous
+/// because the suite runs tests in parallel and this is a refusal, not a wait.
 fn run(mut command: StdCommand, dir: &Path, stdin_file: Option<&Path>) -> Run {
     let n = next_n();
     let out_path = dir.join(format!("run-{n}.stdout"));
@@ -183,7 +188,7 @@ fn run(mut command: StdCommand, dir: &Path, stdin_file: Option<&Path>) -> Run {
         .spawn()
         .expect("spawn coffer-memory");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -569,7 +574,18 @@ async fn mcp_malformed_jsonrpc_never_kills_the_session() {
         ("lone 0xff line", b"\xff\n".to_vec(), Want::AnyError),
     ];
     for (label, bytes, want) in &cases {
+        let started = Instant::now();
         s.probe(label, bytes, *want).await;
+        // The deadline above is a correctness bound; these shapes are the
+        // expensive parses, so their latency is asserted separately. A
+        // quadratic parser would miss this even with a 30-second deadline.
+        if label.starts_with("deep nested") {
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "{label} took {elapsed:?}, more than 10s"
+            );
+        }
     }
 
     // Duplicate ids: each request gets its own response with that id.
@@ -649,9 +665,17 @@ async fn mcp_ten_megabyte_line_is_rejected_and_session_survives() {
     line.resize(line.len() + 10 * 1024 * 1024, b'a');
     line.extend_from_slice(b"\"}}\n");
 
+    let started = Instant::now();
     let extras = s.probe_raw("10 MiB line", &line).await;
+    let elapsed = started.elapsed();
     check_extras("10 MiB line", &extras, Want::Error(-32600));
     assert_eq!(extras[0]["id"], Value::Null);
+    // The 30-second deadline allows for scheduling; this bound is what would
+    // fail if reading or rejecting a large line became slow.
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "10 MiB line took {elapsed:?}, more than 10s"
+    );
 
     let (ok, stderr) = s.finish().await;
     assert!(ok, "session died after a 10 MiB line");

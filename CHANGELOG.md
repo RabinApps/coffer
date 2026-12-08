@@ -5,6 +5,67 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- The host running Coffer and Coffer Memory is untrusted by default. Set
+  `"trusted_host": true` in a config to restore the previous assumption. Startup
+  refuses a configuration that depends on host trust and names the field to
+  change.
+- Coffer: a `token_file` is refused unless `trusted_host` is true. Pass the
+  OpenBao token with `--openbao-token-stdin`; it is held in memory only.
+- Coffer: OpenBao must use `https`, including on loopback, unless `trusted_host`
+  is true.
+- Coffer: `exec` actions are refused unless `trusted_host` is true or the action
+  sets `allow_on_untrusted_host`.
+- Coffer Memory: a `key_file` is refused unless `trusted_host` is true. The key
+  comes from a passphrase on stdin (`--passphrase-stdin`), derived with
+  Argon2id. Existing key-file databases move with
+  `coffer-memory rekey --to-passphrase`.
+- Coffer Memory: `passphrase_openbao` fetches the passphrase from an OpenBao KV
+  field at startup, with the token on stdin (`--openbao-token-stdin`). It is
+  refused with `key_file`.
+- `coffer-memory mcp` cannot read a passphrase, because stdin carries the MCP
+  protocol. On an untrusted host, run MCP with `--upstream` (see Added).
+
+### Migration
+
+Follow these steps in order when upgrading from 0.3.0.
+
+1. Stop `coffer` and `coffer-memory`. A running `serve` holds the audit log lock,
+   so the rekey cannot run while it is up.
+2. Back up the memory database, its `-wal` file, its audit log, and the key file.
+   The backup is encrypted under the old key, so keep the key file with it.
+3. Key-file installs only: set `"trusted_host": true` in the memory config, then
+   run `coffer-memory --config <config> --passphrase-stdin rekey --to-passphrase`.
+   The rekey needs the current `key_file`, so it can run only while trust is on.
+4. Remove `key_file` from the memory config. Keep the old key file, mode 600,
+   off-host with the step-2 backup. Delete it from the host only after you have
+   restored that backup and confirmed it opens. Otherwise the backup cannot be
+   read.
+5. Coffer: remove `token_file` from the Coffer config. Startup refuses it when
+   `trusted_host` is false, before `--openbao-token-stdin` is read.
+6. Coffer: for each `exec` action that must keep running, set
+   `"allow_on_untrusted_host": true` on that action; delete the ones you no
+   longer need. Startup refuses every remaining `exec` action once
+   `trusted_host` is false.
+7. Set `"trusted_host"` to `false` (or remove it) in both configs, and set
+   `openbao_addr` to an `https` address. Start the memory service with either
+   `--passphrase-stdin` (typed) or, for an unattended start, `passphrase_openbao`
+   in its config with `--openbao-token-stdin`.
+8. Restart both services and confirm the `host trust posture` log line.
+
+### Added
+
+- `coffer-memory mcp --upstream <url>` (or `COFFER_MEMORY_UPSTREAM`) runs MCP in
+  proxy mode. Tool calls go to a running `serve`, which holds the key, so the MCP
+  process needs no passphrase or key file. The URL must be https, or http to
+  loopback. Proxied audit entries carry `"transport": "mcp"`.
+- `trusted_host` in both configs, and a startup log line that reports the trust
+  posture (`host trust posture`) without any token or path.
+- `coffer --openbao-token-stdin` reads Coffer's OpenBao token at startup.
+- `coffer-memory --passphrase-stdin` and `coffer-memory rekey --to-passphrase`.
+- `allow_on_untrusted_host` on an `exec` action.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

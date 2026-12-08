@@ -80,6 +80,7 @@ fn write_config(dir: &Path, openbao_addr: String, broker_port: u16) -> PathBuf {
         "listen": "127.0.0.1",
         "port": broker_port,
         "openbao_addr": openbao_addr,
+        "trusted_host": true,
         "token_file": token_path.to_string_lossy(),
         "audit_log": audit_path.to_string_lossy(),
         "agents": {

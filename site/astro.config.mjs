@@ -37,6 +37,7 @@ export default defineConfig({
         { label: 'Start', items: ['start/quick-start', 'start/install'] },
         { label: 'Concepts', items: ['concepts/how-it-works', 'concepts/agent-memory', 'concepts/security-model'] },
         { label: 'Reference', items: ['reference/configuration', 'reference/actions', 'reference/http-api'] },
+        { label: 'Guides', items: ['guides/remote-access'] },
         { label: 'Security', items: ['security/post-quantum', 'security/policy'] },
         { label: 'Changelog', items: ['changelog'] },
       ],

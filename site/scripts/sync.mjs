@@ -13,6 +13,7 @@ const repoBlob = 'https://github.com/RabinApps/coffer/blob/main';
 const pages = [
   { src: 'docs/agent-memory.md', route: 'concepts/agent-memory', title: 'Agent memory', description: 'Schema, backends and roadmap for Coffer Memory.' },
   { src: 'docs/post-quantum.md', route: 'security/post-quantum', title: 'Post-quantum posture', description: 'What is and is not post-quantum safe in Coffer Memory.' },
+  { src: 'docs/remote-access.md', route: 'guides/remote-access', title: 'Remote access', description: 'Serve Coffer Memory behind a Cloudflare tunnel with Access.' },
   { src: 'SECURITY.md', route: 'security/policy', title: 'Security policy', description: 'How to report a vulnerability in Coffer.' },
   { src: 'CHANGELOG.md', route: 'changelog', title: 'Changelog', description: 'Release history for Coffer.' },
 ];

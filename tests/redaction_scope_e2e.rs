@@ -115,6 +115,7 @@ fn write_config(dir: &FsPath, mock: SocketAddr, port: u16) -> (PathBuf, PathBuf)
         "listen": "127.0.0.1",
         "port": port,
         "openbao_addr": format!("http://{mock}"),
+        "trusted_host": true,
         "token_file": token_path.to_string_lossy(),
         "audit_log": audit_path.to_string_lossy(),
         "agents": {

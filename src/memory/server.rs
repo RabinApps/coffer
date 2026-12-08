@@ -257,17 +257,50 @@ async fn ensure_namespace(
     Ok(())
 }
 
-/// Clamps a list request's paging so `offset + limit` stays within
-/// [`MAX_SEARCH_SCAN`]. Returns `(limit, offset)`.
+/// Applies the default and cap to a list request's limit. The offset is passed
+/// through unchanged, so HTTP and MCP return the same page. When `offset + limit`
+/// exceeds [`MAX_SEARCH_SCAN`], the store returns the in-window part of the page
+/// and marks it truncated. An offset at or past the window gives an empty,
+/// truncated page. Returns `(limit, offset)`.
 fn search_window(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
     let limit = limit.unwrap_or(50).clamp(1, 500);
-    let offset = offset.unwrap_or(0).min(MAX_SEARCH_SCAN - limit);
+    let offset = offset.unwrap_or(0);
     (limit, offset)
 }
 
 /// Cuts an agent-supplied string to the audit cap, on a character boundary.
 fn audit_field(input: &str) -> String {
     input.chars().take(AUDIT_FIELD_CHARS).collect()
+}
+
+/// Which front end made a request, for the audit log. The MCP proxy sends
+/// `X-Coffer-Transport: mcp`. The header is not authenticated: it labels the
+/// audit line and grants nothing, so any other value is recorded as `http`.
+fn front_end_of(headers: &HeaderMap) -> &'static str {
+    match headers
+        .get(super::upstream::TRANSPORT_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(value) if value == super::upstream::TRANSPORT_VALUE => "mcp",
+        _ => "http",
+    }
+}
+
+/// Names the agent that owns the bearer token. The MCP proxy calls this at
+/// startup to check its `--agent` label against the token. It reads identity
+/// only, so it writes no audit line, and it never logs the token.
+pub async fn whoami(
+    State(state): State<MemoryState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let config = state
+        .config
+        .get()
+        .map_err(|error| internal("load memory config", &error))?;
+    match authenticate(&config, &headers) {
+        Some((name, _)) => Ok(Json(json!({ "agent": name }))),
+        None => Err(ApiError::unauthorized()),
+    }
 }
 
 pub async fn list(
@@ -305,7 +338,7 @@ pub async fn list(
     let page = state
         .store
         .search(&agent_name, &filter)
-        .map_err(|error| internal("memory list failed", &error))?;
+        .map_err(|error| status_for_store_error(&error))?;
     let truncated = page.truncated;
     let memories = page.records;
 
@@ -313,6 +346,7 @@ pub async fn list(
         .audit
         .append(json!({
             "event": "memory_list",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "namespace": params.namespace,
             "kind": params.kind,
@@ -366,6 +400,7 @@ pub async fn save(
         .audit
         .append(json!({
             "event": "memory_save",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "namespace": input.namespace,
             "kind": input.kind,
@@ -384,6 +419,7 @@ pub async fn save(
         .audit
         .append(json!({
             "event": "memory_save",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": record.id,
             "namespace": record.namespace,
@@ -421,6 +457,7 @@ pub async fn get_one(
         .audit
         .append(json!({
             "event": "memory_get",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "namespace": record.namespace,
@@ -459,6 +496,7 @@ pub async fn forget(
         .audit
         .append(json!({
             "event": "memory_forget",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "status": "attempt",
@@ -478,6 +516,7 @@ pub async fn forget(
         .audit
         .append(json!({
             "event": "memory_forget",
+            "transport": front_end_of(&headers),
             "agent": agent_name,
             "id": id,
             "key": record.map(|record| record.key),
@@ -506,6 +545,7 @@ pub struct ListParams {
 fn router(state: MemoryState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/whoami", get(whoami))
         .route("/v1/memories", get(list).post(save))
         .route("/v1/memories/{id}", get(get_one).delete(forget))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -762,14 +802,13 @@ mod tests {
     }
 
     #[test]
-    fn search_window_caps_offset_plus_limit() {
+    fn search_window_caps_limit_and_passes_offset_through() {
         assert_eq!(search_window(None, None), (50, 0));
         assert_eq!(search_window(Some(0), None), (1, 0));
         assert_eq!(search_window(Some(9_999), None), (500, 0));
         let (limit, offset) = search_window(Some(50), Some(usize::MAX));
         assert_eq!(limit, 50);
-        assert_eq!(offset, MAX_SEARCH_SCAN - 50);
-        assert!(offset + limit <= MAX_SEARCH_SCAN);
+        assert_eq!(offset, usize::MAX);
     }
 
     #[test]

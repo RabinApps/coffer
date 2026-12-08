@@ -14,6 +14,8 @@ use tempfile::TempDir;
 
 const TOKEN: &str = "audit-concurrency-token-alex";
 const WRITES: usize = 200;
+/// Concurrent requests allowed in flight; kept under the 128-entry macOS accept queue.
+const MAX_IN_FLIGHT: usize = 64;
 
 fn write_config(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let key = dir.join("memory.key");
@@ -23,6 +25,7 @@ fn write_config(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         "listen": "127.0.0.1",
         "port": 0,
         "db_path": dir.join("memory.db"),
+        "trusted_host": true,
         "key_file": key,
         "audit_log": audit_log,
         "crypto": { "algorithm": "aes-256-gcm" },
@@ -52,15 +55,24 @@ async fn parallel_memory_writes_keep_audit_chain_intact() {
         std::future::pending::<()>(),
     ));
 
+    // Every append runs two fsyncs under one process-wide lock, so the 200
+    // writes complete in order at disk speed. 60 seconds is twice the observed
+    // slow-disk time and still fails a real hang within a minute.
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap();
+    // Cap requests in flight so the connect burst fits the kernel accept queue.
+    // macOS clamps the listen backlog to kern.ipc.somaxconn (128), and a larger
+    // burst is reset during connect. All WRITES still run and are asserted.
+    let in_flight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let writes: Vec<_> = (0..WRITES)
         .map(|index| {
             let client = client.clone();
             let base = base.clone();
+            let in_flight = in_flight.clone();
             tokio::spawn(async move {
+                let _slot = in_flight.acquire_owned().await.unwrap();
                 client
                     .post(format!("{base}/v1/memories"))
                     .bearer_auth(TOKEN)
@@ -112,21 +124,33 @@ async fn verify_during_appends_never_fails_an_intact_chain() {
     let audit = audit::AuditLog::open(&audit_path).unwrap();
 
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The verifier signals its first completed pass. Without that handshake,
+    // a loaded machine could run every append before the verifier thread is
+    // scheduled, which is not the property under test.
+    let (first_pass, verified_once) = std::sync::mpsc::channel::<()>();
     let verifier = {
         let done = done.clone();
         let path = audit_path.clone();
         std::thread::spawn(move || {
             let mut runs = 0usize;
             let mut failures = Vec::new();
+            let mut signalled = false;
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Err(error) = audit::verify(&path) {
                     failures.push(format!("{error:#}"));
                 }
                 runs += 1;
+                if !signalled {
+                    let _ = first_pass.send(());
+                    signalled = true;
+                }
             }
             (runs, failures)
         })
     };
+    verified_once
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the verifier must complete a pass before the appends start");
 
     let appends: Vec<_> = (0..WRITES)
         .map(|index| {

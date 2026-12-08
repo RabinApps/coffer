@@ -76,7 +76,7 @@ mod tests {
             listen: "127.0.0.1".to_string(),
             port: 8301,
             db_path: "/tmp/memory.db".into(),
-            key_file: "/tmp/memory.key".into(),
+            key_file: Some("/tmp/memory.key".into()),
             audit_log: "/tmp/memory-audit.log".into(),
             crypto: Default::default(),
             limits: Default::default(),
@@ -88,6 +88,8 @@ mod tests {
                 },
             )]),
             allow_remote: false,
+            trusted_host: true,
+            passphrase_openbao: None,
             tls: None,
         }
     }

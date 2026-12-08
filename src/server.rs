@@ -3,7 +3,7 @@ use crate::audit;
 use crate::auth::authenticate;
 use crate::config::{ActionSpec, ConfigStore};
 use crate::error::ApiError;
-use crate::openbao::OpenBaoClient;
+use crate::openbao::{OpenBaoClient, TokenSource};
 use crate::redact::Redactor;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -35,9 +35,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Arc<ConfigStore>) -> anyhow::Result<Self> {
+    /// Whether the OpenBao token may be used under the current config. A token
+    /// file is read on each request, so once trust is withdrawn by a reload it
+    /// must stop being used. Fails closed when the config cannot be read.
+    pub fn openbao_allowed(&self, config: &crate::config::Config) -> bool {
+        !self.openbao.uses_token_file() || config.trusted_host
+    }
+
+    /// `token` is resolved once at startup (see `main`), never re-read from
+    /// the config file, so a config reload cannot switch the token source.
+    pub fn new(config: Arc<ConfigStore>, token: TokenSource) -> anyhow::Result<Self> {
         let loaded = config.get()?;
-        let openbao = OpenBaoClient::new(&loaded.openbao_addr, loaded.token_file.clone())?;
+        let openbao = OpenBaoClient::new(&loaded.openbao_addr, token)?;
         let action_client = reqwest::Client::builder()
             // Never follow redirects: an authenticated action must not be
             // bounced to an attacker-controlled origin.
@@ -292,6 +301,10 @@ pub async fn use_secret(
     )
     .await?;
 
+    if !state.openbao_allowed(&config) {
+        tracing::error!("token file in use but trusted_host is now false; refusing OpenBao read");
+        return Err(ApiError::internal());
+    }
     let fields = match state.openbao.read_secret(&spec.path).await {
         Ok(fields) => fields,
         Err(error) => {
@@ -406,6 +419,9 @@ pub async fn renew(
     if authenticate(&config, &headers).is_none() {
         return Err(refuse_unauthenticated(&config, "/v1/token/renew", &headers, peer.0).await);
     }
+    if !state.openbao_allowed(&config) {
+        return Err(ApiError::internal());
+    }
     state
         .openbao
         .renew_self()
@@ -417,6 +433,17 @@ pub async fn renew(
 pub async fn renewal_loop(state: AppState, interval: Duration) {
     loop {
         tokio::time::sleep(interval).await;
+        let config = match state.config.get() {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::error!(error = ?error, "config unreadable; skipping token renewal");
+                continue;
+            }
+        };
+        if !state.openbao_allowed(&config) {
+            tracing::error!("token file in use but trusted_host is now false; skipping renewal");
+            continue;
+        }
         if let Err(error) = state.openbao.renew_self().await {
             tracing::warn!(%error, "broker token renewal failed");
         }

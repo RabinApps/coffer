@@ -2,7 +2,7 @@
   "listen": "127.0.0.1",
   "port": 8301,
   "db_path": "/Users/you/.coffer/memory.db",
-  "key_file": "/Users/you/.coffer/memory.key",
+  "trusted_host": false,
   "audit_log": "/Users/you/.coffer/memory-audit.log",
   "crypto": {
     "algorithm": "aes-256-gcm"

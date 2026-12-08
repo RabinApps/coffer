@@ -1091,6 +1091,7 @@ fn cli_output_and_logs_do_not_leak_plaintext_or_keys() {
             "listen": "127.0.0.1",
             "port": 8301,
             "db_path": db,
+            "trusted_host": true,
             "key_file": key,
             "audit_log": audit,
             "crypto": { "algorithm": "aes-256-gcm" },

@@ -3,11 +3,13 @@ use clap::{Parser, Subcommand};
 use coffer::memory::{
     self, config::is_loopback, crypto::Cipher, mcp::McpServer, server::MemoryState,
 };
+use coffer::openbao::{OpenBaoClient, TokenSource};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 /// Printed once on stdout when `serve` binds port 0, followed by the bound
 /// address (for example `COFFER_MEMORY_LISTENING 127.0.0.1:54321`).
@@ -52,6 +54,20 @@ struct Args {
     )]
     config: PathBuf,
 
+    /// Read the memory passphrase from stdin, the key source on a host that
+    /// keeps no key file. Use `read -rs` so it never reaches argv or history:
+    /// `read -rs P && printf '%s\n' "$P" | coffer-memory --passphrase-stdin serve`.
+    /// Not supported by `mcp`, whose protocol uses stdin.
+    #[arg(long, global = true)]
+    passphrase_stdin: bool,
+
+    /// Read an OpenBao token from stdin and use it once, at startup, to fetch
+    /// the passphrase named by `passphrase_openbao` in the config. The token
+    /// stays in memory and is never written to disk. Applies to serve, check,
+    /// migrate, export and import. Not supported with --passphrase-stdin.
+    #[arg(long, global = true)]
+    openbao_token_stdin: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -84,8 +100,16 @@ enum Command {
         /// in process listings. Use --token-file or COFFER_MEMORY_TOKEN.
         #[arg(long, value_name = "TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Forward tool calls to a running `serve` at this base URL, instead of
+        /// opening the store here. Use this on an untrusted host, where the
+        /// key lives only in `serve`. Must be https, or http to loopback. Put
+        /// the URL of a Cloudflare tunnel here for a remote agent.
+        #[arg(long, value_name = "URL", env = "COFFER_MEMORY_UPSTREAM")]
+        upstream: Option<String>,
     },
-    /// Generate a 256-bit AES-256-GCM key file.
+    /// Generate a 256-bit AES-256-GCM key file. For trusted hosts only: a key
+    /// file on the same machine as the database exposes every value to anyone
+    /// with host access. Untrusted hosts use --passphrase-stdin instead.
     Keygen {
         #[arg(long, default_value = "~/.coffer/memory.key")]
         out: PathBuf,
@@ -98,6 +122,17 @@ enum Command {
     Check,
     /// Re-seal memories written by 0.1.0 under the current AAD. Safe to re-run.
     Migrate,
+    /// Move a key-file database to passphrase protection. Needs the current
+    /// key_file in the config, so run it once on the trusted host with
+    /// trusted_host set to true and --passphrase-stdin. Afterwards, remove
+    /// key_file from the config and keep the old key off-host for as long as a
+    /// database backup taken before the rekey exists: this command reseals only
+    /// the configured database, not its backups.
+    Rekey {
+        /// Required. Confirms the passphrase is the new key source.
+        #[arg(long)]
+        to_passphrase: bool,
+    },
     /// Generate a recipient key pair (X25519 + ML-KEM-768) and a sender
     /// signing key pair (ML-DSA-65).
     ///
@@ -161,7 +196,15 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum AuditAction {
     /// Verify the hash chain and the anchor. Exits non-zero on any mismatch.
-    Verify,
+    ///
+    /// The anchor is a file on this host, so an attacker who can write the log
+    /// can usually rewrite the anchor too. Pass `--expect-head` with a head
+    /// hash you copied off the host, to check the log against that instead.
+    Verify {
+        /// Head hash recorded off-host (the `head` field from an earlier run).
+        #[arg(long, value_name = "HEX")]
+        expect_head: Option<String>,
+    },
     /// Write the anchor from a log that verifies. Use once after upgrading.
     Seal,
 }
@@ -177,6 +220,39 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config_path = expand(&args.config);
+    if args.passphrase_stdin && matches!(args.command, Some(Command::HashToken)) {
+        anyhow::bail!(
+            "hash-token reads the token from stdin, so it cannot also read --passphrase-stdin"
+        );
+    }
+    if args.passphrase_stdin && matches!(args.command, Some(Command::Mcp { .. })) {
+        anyhow::bail!(
+            "mcp cannot read a passphrase from stdin, because stdin carries the MCP protocol; \
+             on an untrusted host, use --upstream to forward calls to a running serve"
+        );
+    }
+    let needs_store = match args.command.as_ref() {
+        None => true,
+        Some(command) => opens_store(command),
+    };
+    if args.openbao_token_stdin && !needs_store {
+        anyhow::bail!(
+            "--openbao-token-stdin only applies to serve, check, migrate, export and import"
+        );
+    }
+    if args.openbao_token_stdin && args.passphrase_stdin {
+        anyhow::bail!(
+            "--openbao-token-stdin and --passphrase-stdin both read stdin; use one passphrase source"
+        );
+    }
+    let passphrase = if args.passphrase_stdin {
+        Some(read_passphrase()?)
+    } else if needs_store {
+        fetch_startup_passphrase(&config_path, args.openbao_token_stdin).await?
+    } else {
+        None
+    };
+    let passphrase_ref: Option<&str> = passphrase.as_ref().map(|value| value.as_str());
 
     match args.command.unwrap_or(Command::Serve { listen: None }) {
         Command::Keygen { out, force } => {
@@ -195,7 +271,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Check => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -218,8 +294,50 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Rekey { to_passphrase } => {
+            if !to_passphrase {
+                anyhow::bail!("pass --to-passphrase to confirm the move to passphrase protection");
+            }
+            let passphrase = passphrase
+                .as_ref()
+                .context("rekey needs --passphrase-stdin for the new passphrase")?;
+            let config = memory::load_config(&config_path)?;
+            let audit =
+                memory::audit::AuditLog::open(&config.audit_log).context("open audit log")?;
+            // The attempt is recorded before anything changes. If that record
+            // cannot be written, the database is left as it was.
+            audit
+                .append(json!({ "event": "memory_rekey", "status": "started" }))
+                .await?;
+            let resealed = match memory::rekey_to_passphrase(&config_path, passphrase) {
+                Ok(resealed) => resealed,
+                Err(error) => {
+                    let _ = audit
+                        .append(json!({ "event": "memory_rekey", "status": "failed" }))
+                        .await;
+                    return Err(error);
+                }
+            };
+            audit
+                .append(json!({
+                    "event": "memory_rekey",
+                    "resealed": resealed,
+                    "status": "ok",
+                    "next": "keep this key file, mode 600, off-host: it is required to read any pre-rekey database backup, including backups created by a separate migration procedure, which this rekey does not re-seal. Do not delete every copy of the old key while such a backup exists",
+                }))
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "resealed": resealed,
+                    "next": "remove key_file from the config and keep the old key file, mode 600, off-host for as long as a pre-rekey database backup exists; this rekey does not re-seal backups",
+                }))?
+            );
+            Ok(())
+        }
         Command::Migrate => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let before = build.store.legacy_count()?;
             let rewritten = build.store.migrate_legacy()?;
             build
@@ -274,18 +392,20 @@ async fn main() -> Result<()> {
             out,
             force,
         } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let envelope =
                 memory::export::export_agent(&build.store, &agent, &recipient, &sign_key)?;
             // The export must never replace an input it depends on.
-            let protected: [&Path; 6] = [
+            let mut protected: Vec<&Path> = vec![
                 recipient.as_path(),
                 sign_key.as_path(),
                 config_path.as_path(),
                 build.config.db_path.as_path(),
-                build.config.key_file.as_path(),
                 build.config.audit_log.as_path(),
             ];
+            if let Some(key_file) = &build.config.key_file {
+                protected.push(key_file.as_path());
+            }
             memory::export::write_export(&out, &envelope, force, &protected)?;
             build
                 .audit
@@ -307,7 +427,7 @@ async fn main() -> Result<()> {
             sender,
             from,
         } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             // The attempt is recorded durably before any row is committed. If
             // that record cannot be written, nothing is imported.
             build
@@ -356,9 +476,20 @@ async fn main() -> Result<()> {
             // and sealing is the way to bring such a log back.
             let config = memory::load_config(&config_path)?;
             let path = &config.audit_log;
-            let verified = match action {
-                AuditAction::Verify => memory::audit::verify(path)?,
-                AuditAction::Seal => memory::audit::seal(path)?,
+            let (verified, expected) = match action {
+                AuditAction::Verify { expect_head } => {
+                    let verified = memory::audit::verify(path)?;
+                    if let Some(expected) = &expect_head {
+                        if !expected.eq_ignore_ascii_case(&verified.head) {
+                            anyhow::bail!(
+                                "audit head {} does not match the expected head {expected}",
+                                verified.head
+                            );
+                        }
+                    }
+                    (verified, expect_head.is_some())
+                }
+                AuditAction::Seal => (memory::audit::seal(path)?, false),
             };
             println!(
                 "{}",
@@ -367,12 +498,18 @@ async fn main() -> Result<()> {
                     "audit_log": path,
                     "entries": verified.entries,
                     "head": verified.head,
+                    "checked_against_off_host_head": expected,
+                    "note": if expected {
+                        serde_json::Value::Null
+                    } else {
+                        json!("anchor is a file on this host; record \"head\" off-host and re-run with --expect-head")
+                    },
                 }))?
             );
             Ok(())
         }
         Command::Serve { listen } => {
-            let build = memory::build(&config_path)?;
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             let legacy = build.store.legacy_count()?;
             if legacy > 0 {
                 tracing::warn!(
@@ -429,9 +566,37 @@ async fn main() -> Result<()> {
             agent,
             token_file,
             token,
+            upstream,
         } => {
             let token = resolve_token(token_file.as_deref().map(expand).as_deref(), token)?;
-            let build = memory::build(&config_path)?;
+            if let Some(url) = upstream {
+                let access = match (
+                    std::env::var("COFFER_MEMORY_ACCESS_CLIENT_ID").ok(),
+                    std::env::var("COFFER_MEMORY_ACCESS_CLIENT_SECRET").ok(),
+                ) {
+                    (None, None) => None,
+                    (Some(id), Some(secret)) => {
+                        Some(memory::upstream::AccessToken::new(&id, &secret)?)
+                    }
+                    _ => anyhow::bail!(
+                        "set both COFFER_MEMORY_ACCESS_CLIENT_ID and COFFER_MEMORY_ACCESS_CLIENT_SECRET, or neither"
+                    ),
+                };
+                let upstream = memory::upstream::Upstream::with_access(&url, &token, access)?;
+                // Use the upstream request path (which carries Access service-token
+                // headers) for the startup health check too, so a policy that
+                // protects every route cannot block the proxy from starting.
+                upstream.health().await?;
+                // The service picks the acting agent from the token, so `--agent`
+                // must name the token's owner or every call would run as that owner.
+                // UpstreamError::Unauthorized displays as "agent token refused by the memory service".
+                let token_agent = upstream.whoami().await?;
+                if token_agent != agent {
+                    anyhow::bail!("token belongs to agent {token_agent}, not --agent {agent}");
+                }
+                return McpServer::proxy(agent, &token, upstream).run().await;
+            }
+            let build = memory::build_with_passphrase(&config_path, passphrase_ref)?;
             memory::auth::authenticate_named(&build.config, &agent, &token)
                 .ok_or_else(|| anyhow::anyhow!("invalid agent name or token"))?;
             let server =
@@ -506,6 +671,85 @@ fn read_token_file(path: &std::path::Path) -> Result<String> {
         anyhow::bail!("token file {} is empty", path.display());
     }
     Ok(token)
+}
+
+/// Commands that open the memory store, and so need the passphrase.
+fn opens_store(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Serve { .. }
+            | Command::Check
+            | Command::Migrate
+            | Command::Export { .. }
+            | Command::Import { .. }
+    )
+}
+
+/// Reads the passphrase from stdin, without its line ending. It is held in a
+/// zeroizing buffer and checked for length before any key is derived.
+fn read_passphrase() -> Result<Zeroizing<String>> {
+    read_stdin_secret("passphrase")
+}
+
+/// Reads one secret from stdin, without its line ending, into a zeroizing buffer.
+fn read_stdin_secret(what: &str) -> Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .with_context(|| format!("read {what} from stdin"))?;
+    let secret = Zeroizing::new(raw.trim_end_matches(['\r', '\n']).to_string());
+    if secret.is_empty() {
+        anyhow::bail!("no {what} on stdin");
+    }
+    Ok(secret)
+}
+
+/// Fetches the memory passphrase from OpenBao, if the config names a source.
+/// The OpenBao token comes from stdin and is used for this one read. Nothing
+/// here logs the token or the passphrase.
+///
+/// Returns `None` when the config has no source and no token was given, so the
+/// store reports its usual "no encryption key" refusal.
+async fn fetch_startup_passphrase(
+    config_path: &Path,
+    token_from_stdin: bool,
+) -> Result<Option<Zeroizing<String>>> {
+    let config = memory::load_config(config_path)?;
+    let Some(source) = config.passphrase_openbao.as_ref() else {
+        if token_from_stdin {
+            anyhow::bail!(
+                "--openbao-token-stdin was given, but the config has no passphrase_openbao section"
+            );
+        }
+        return Ok(None);
+    };
+    if !token_from_stdin {
+        anyhow::bail!(
+            "the config fetches the passphrase from OpenBao: pass --openbao-token-stdin, \
+             with the OpenBao token on stdin"
+        );
+    }
+    let token = read_stdin_secret("OpenBao token")?;
+    let client = OpenBaoClient::new(&source.addr, TokenSource::memory(&token)?)?;
+    drop(token);
+    let secret = client
+        .read_secret(&source.path)
+        .await
+        .context("read the memory passphrase from OpenBao")?;
+    let value = secret
+        .get(&source.field)
+        .and_then(|value| value.as_str())
+        .with_context(|| {
+            format!(
+                "OpenBao secret at {} has no string field {:?}",
+                source.path, source.field
+            )
+        })?;
+    if value.is_empty() {
+        anyhow::bail!("the passphrase in OpenBao is empty");
+    }
+    tracing::info!("memory passphrase fetched from OpenBao");
+    Ok(Some(Zeroizing::new(value.to_string())))
 }
 
 fn expand(path: &std::path::Path) -> PathBuf {

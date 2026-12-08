@@ -50,6 +50,7 @@ fn write_config(dir: &Path, port: u16, limits: Option<Value>) -> Paths {
         "listen": "127.0.0.1",
         "port": port,
         "db_path": db,
+        "trusted_host": true,
         "key_file": key,
         "audit_log": audit,
         "crypto": { "algorithm": "aes-256-gcm" },

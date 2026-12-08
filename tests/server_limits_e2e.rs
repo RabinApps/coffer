@@ -79,6 +79,7 @@ fn write_broker_config(dir: &Path, mock: SocketAddr, port: u16) -> PathBuf {
         "listen": "127.0.0.1",
         "port": port,
         "openbao_addr": format!("http://{mock}"),
+        "trusted_host": true,
         "token_file": token_path.to_string_lossy(),
         "audit_log": dir.join("audit.log").to_string_lossy(),
         "agents": {
@@ -210,6 +211,7 @@ fn write_memory_config(dir: &Path, tls: Option<Value>) -> (PathBuf, PathBuf) {
         "listen": "127.0.0.1",
         "port": free_port(),
         "db_path": dir.join("memory.db"),
+        "trusted_host": true,
         "key_file": key_path,
         "audit_log": audit_path,
         "crypto": { "algorithm": "aes-256-gcm" },

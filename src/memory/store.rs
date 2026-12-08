@@ -1,9 +1,12 @@
 use super::config::{validate_namespace, Limits};
 use super::crypto::Cipher;
 use super::guard;
+use super::server::MAX_SEARCH_SCAN;
 use anyhow::{bail, Context, Result};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
@@ -120,6 +123,10 @@ struct RawRow {
     schema_version: i64,
 }
 
+/// Largest serialized size of one list page. Stays under the 4 MiB the MCP
+/// proxy accepts from the service, with room for the response envelope.
+const MAX_PAGE_BYTES: usize = 3 * 1024 * 1024;
+
 const SELECT_COLUMNS: &str = "id, agent_id, namespace, kind, key, value_enc, tags, created_at, updated_at, expires_at, schema_version";
 
 #[derive(Clone)]
@@ -131,10 +138,92 @@ struct Inner {
     conn: Mutex<Connection>,
     cipher: Cipher,
     limits: Limits,
+    /// The key source and KDF salt this process opened with. Writes check
+    /// them against the database, so a process still holding an old key
+    /// cannot write after a rekey or a key-source change.
+    epoch: KeyEpoch,
+}
+
+/// The stored key identity: the key source and the KDF salt. Both are `None`
+/// for a database that has no key metadata (tests that open with a raw cipher).
+/// A store is bound to the epoch its cipher was chosen under, so a change
+/// between choosing the cipher and opening the store is caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEpoch {
+    source: Option<String>,
+    salt: Option<String>,
+}
+
+impl KeyEpoch {
+    /// The KDF salt in this epoch, when the database is passphrase-protected.
+    pub fn salt(&self) -> Option<&str> {
+        self.salt.as_deref()
+    }
+}
+
+/// Reads the stored key identity on `conn` in one statement, so both values
+/// come from the same snapshot.
+fn read_key_epoch(conn: &Connection) -> Result<KeyEpoch> {
+    let mut statement = conn
+        .prepare("SELECT key, value FROM coffer_meta WHERE key IN (?1, ?2)")
+        .context("prepare key metadata read")?;
+    let rows = statement
+        .query_map(params![META_KEY_SOURCE, META_KDF_SALT], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .context("read key metadata")?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .context("read key metadata")?;
+    let find = |key: &str| {
+        rows.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    Ok(KeyEpoch {
+        source: find(META_KEY_SOURCE),
+        salt: find(META_KDF_SALT),
+    })
+}
+
+/// Reads the key identity of the database at `path`. Used when choosing a
+/// cipher, so the cipher and the epoch are taken from one snapshot.
+pub fn read_key_epoch_at(path: &Path) -> Result<KeyEpoch> {
+    let conn = open_meta_connection(path)?;
+    read_key_epoch(&conn)
+}
+
+/// Refuses a write when the key identity changed after this process opened the
+/// database. Such a write would be sealed under a key the stored metadata no
+/// longer describes. The caller must restart with the current key source.
+fn check_key_epoch(conn: &Connection, opened: &KeyEpoch) -> Result<()> {
+    if read_key_epoch(conn)? != *opened {
+        bail!("the memory database key changed while this service was running; restart it with the current key source");
+    }
+    Ok(())
 }
 
 impl MemoryStore {
     pub fn open(path: &Path, cipher: Cipher, limits: Limits) -> Result<Self> {
+        Self::open_inner(path, cipher, limits, None)
+    }
+
+    /// Opens a store bound to the `epoch` its cipher was chosen under. Writes
+    /// are refused if the database's key identity has changed since.
+    pub fn open_bound(
+        path: &Path,
+        cipher: Cipher,
+        limits: Limits,
+        epoch: KeyEpoch,
+    ) -> Result<Self> {
+        Self::open_inner(path, cipher, limits, Some(epoch))
+    }
+
+    fn open_inner(
+        path: &Path,
+        cipher: Cipher,
+        limits: Limits,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -174,6 +263,12 @@ impl MemoryStore {
         )
         .context("migrate memory database")?;
         ensure_schema_version_column(&conn).context("migrate memory database")?;
+        conn.execute_batch(META_TABLE_SQL)
+            .context("create metadata table")?;
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => read_key_epoch(&conn)?,
+        };
 
         restrict_file(path);
 
@@ -182,6 +277,7 @@ impl MemoryStore {
                 conn: Mutex::new(conn),
                 cipher,
                 limits,
+                epoch,
             }),
         })
     }
@@ -301,6 +397,7 @@ impl MemoryStore {
 
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin memory transaction")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
         purge_expired(&tx, &now)?;
         let record = self.write_one(&tx, agent, input, &now, expires_at)?;
         tx.commit().context("commit memory")?;
@@ -321,6 +418,7 @@ impl MemoryStore {
 
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin memory batch")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
         purge_expired(&tx, &now)?;
         let mut saved = Vec::with_capacity(inputs.len());
         for (input, expires_at) in inputs.iter().zip(expiries) {
@@ -424,7 +522,18 @@ impl MemoryStore {
     pub fn search(&self, agent: &str, filter: &ListFilter) -> Result<SearchPage> {
         let limit = filter.limit.clamp(1, 500);
         let offset = filter.offset.min(100_000);
-        let wanted = offset + limit;
+        if offset >= MAX_SEARCH_SCAN {
+            // Past the window every caller gets the same answer. Matches may
+            // exist there, so the page is reported as truncated.
+            return Ok(SearchPage {
+                records: Vec::new(),
+                skipped: 0,
+                truncated: true,
+            });
+        }
+        // A page that straddles the window end is served up to the window
+        // edge, and reported as truncated because matches may lie beyond it.
+        let (wanted, clipped) = window_end(offset, limit);
         let now = now_string();
         {
             let conn = self.inner.conn.lock().expect("memory database poisoned");
@@ -448,6 +557,7 @@ impl MemoryStore {
         let mut skipped = 0usize;
         let mut truncated = false;
         let mut records = Vec::new();
+        let mut page_bytes = 0usize;
 
         'scan: loop {
             let remaining = scan_budget - examined;
@@ -487,6 +597,10 @@ impl MemoryStore {
                     }
                 }
                 if matched >= offset {
+                    page_bytes += serde_json::to_vec(&record).map_or(0, |bytes| bytes.len());
+                    if page_bytes > MAX_PAGE_BYTES {
+                        return invalid("list page would exceed 3 MiB; request a smaller limit");
+                    }
                     records.push(record);
                 }
                 matched += 1;
@@ -506,6 +620,7 @@ impl MemoryStore {
                 "memory search reached limits.scan_limit; results may be incomplete"
             );
         }
+        truncated |= clipped;
         Ok(SearchPage {
             records,
             skipped,
@@ -598,6 +713,7 @@ impl MemoryStore {
     pub fn migrate_legacy(&self) -> Result<usize> {
         let mut conn = self.inner.conn.lock().expect("memory database poisoned");
         let tx = conn.transaction().context("begin legacy migration")?;
+        check_key_epoch(&tx, &self.inner.epoch)?;
 
         let rows = tx
             .prepare(&format!(
@@ -647,20 +763,7 @@ impl MemoryStore {
     }
 
     fn decode(&self, raw: RawRow) -> Result<MemoryRecord> {
-        let aad = match raw.schema_version {
-            SCHEMA_LEGACY => legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key),
-            SCHEMA_CURRENT => aad_v2(&AadV2 {
-                id: &raw.id,
-                agent: &raw.agent_id,
-                namespace: &raw.namespace,
-                key: &raw.key,
-                kind: &raw.kind,
-                tags: &raw.tags,
-                created_at: &raw.created_at,
-                expires_at: raw.expires_at.as_deref(),
-            }),
-            other => bail!("memory {} has unsupported schema version {other}", raw.id),
-        };
+        let aad = raw_aad(&raw)?;
         let plaintext = self
             .inner
             .cipher
@@ -682,6 +785,256 @@ impl MemoryStore {
             expires_at: raw.expires_at,
         })
     }
+}
+
+/// The associated data a row was sealed with, chosen by its schema version.
+fn raw_aad(raw: &RawRow) -> Result<String> {
+    Ok(match raw.schema_version {
+        SCHEMA_LEGACY => legacy_associated_data(&raw.agent_id, &raw.namespace, &raw.key),
+        SCHEMA_CURRENT => aad_v2(&AadV2 {
+            id: &raw.id,
+            agent: &raw.agent_id,
+            namespace: &raw.namespace,
+            key: &raw.key,
+            kind: &raw.kind,
+            tags: &raw.tags,
+            created_at: &raw.created_at,
+            expires_at: raw.expires_at.as_deref(),
+        }),
+        other => bail!("memory {} has unsupported schema version {other}", raw.id),
+    })
+}
+
+/// Metadata that must be readable before the encryption key exists: the
+/// passphrase KDF salt and a passphrase check value. Kept in its own table.
+/// None of it is secret; the check value is a ciphertext of a fixed string.
+const META_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS coffer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+pub const META_KDF_SALT: &str = "kdf_salt";
+pub const META_PASSPHRASE_CHECK: &str = "passphrase_check";
+/// Which key source sealed this database: "key_file" or "passphrase". Absent in
+/// databases created before the row existed; those are claimed on next open.
+pub const META_KEY_SOURCE: &str = "key_source";
+
+/// The key source a database is bound to. A database is opened only by the
+/// source it was first sealed with, or by a rekey to passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    KeyFile,
+    Passphrase,
+}
+
+impl KeySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeySource::KeyFile => "key_file",
+            KeySource::Passphrase => "passphrase",
+        }
+    }
+}
+
+/// Opens the database for metadata access, creating it privately if needed.
+/// Does not create the memories table; that happens in `MemoryStore::open`.
+fn open_meta_connection(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+            restrict_dir(parent);
+        }
+    }
+    ensure_db_file(path)?;
+    let conn = Connection::open(path)
+        .with_context(|| format!("open memory database: {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(META_TABLE_SQL)
+        .context("create metadata table")?;
+    Ok(conn)
+}
+
+pub fn meta_get(path: &Path, key: &str) -> Result<Option<String>> {
+    let conn = open_meta_connection(path)?;
+    conn.query_row(
+        "SELECT value FROM coffer_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("read metadata")
+}
+
+/// Records which key source a database uses, and writes `meta` entries that
+/// keep any value already present. Runs in one Immediate transaction, so the
+/// checks and the writes are atomic with respect to any other process.
+///
+/// Refuses when the database already records the other key source. A key file
+/// cannot claim a database that has a passphrase salt, since rekey is the only
+/// supported way from key file to passphrase. Init writes the salt, check and
+/// source together, so a crash cannot leave one without the others.
+/// Binds the database to `source` and writes `meta`, in one transaction.
+/// Returns the key identity read inside that transaction, after the writes.
+pub fn meta_claim_key_source(
+    path: &Path,
+    source: KeySource,
+    meta: &[(&str, String)],
+) -> Result<KeyEpoch> {
+    let mut conn = open_meta_connection(path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin key source claim")?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT value FROM coffer_meta WHERE key = ?1",
+            params![META_KEY_SOURCE],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read key source")?;
+    if let Some(existing) = existing.as_deref() {
+        if existing != source.as_str() {
+            bail!(
+                "database key source is {existing}; a {} cannot open it. Start with the \
+                 matching key source, or run `coffer-memory rekey --to-passphrase` first",
+                source.as_str()
+            );
+        }
+    }
+    if source == KeySource::KeyFile {
+        let salt: Option<String> = tx
+            .query_row(
+                "SELECT value FROM coffer_meta WHERE key = ?1",
+                params![META_KDF_SALT],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read KDF salt")?;
+        if salt.is_some() {
+            bail!(
+                "the database is passphrase-protected; remove key_file from the config and \
+                 start with --passphrase-stdin"
+            );
+        }
+    }
+    for (key, value) in meta {
+        tx.execute(
+            "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+        params![META_KEY_SOURCE, source.as_str()],
+    )
+    .context("write key source")?;
+    let epoch = read_key_epoch(&tx)?;
+    tx.commit().context("commit key source claim")?;
+    Ok(epoch)
+}
+
+/// Stores a metadata value only if none exists yet. Returns whether it wrote.
+pub fn meta_put_if_absent(path: &Path, key: &str, value: &str) -> Result<bool> {
+    let conn = open_meta_connection(path)?;
+    let written = conn
+        .execute(
+            "INSERT OR IGNORE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    Ok(written == 1)
+}
+
+/// Number of memory rows, counting rows whose schema is unknown too. Zero when
+/// the table has not been created yet.
+pub fn row_count(path: &Path) -> Result<i64> {
+    let conn = open_meta_connection(path)?;
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memories'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(0);
+    }
+    conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .context("count memories")
+}
+
+/// Re-seals every memory from `old` to `new` and writes `meta` entries in one
+/// transaction. Either every row and the metadata change, or nothing does.
+/// Returns the number of rows re-sealed.
+pub fn reseal_database(
+    path: &Path,
+    old: &Cipher,
+    new: &Cipher,
+    meta: &[(&str, String)],
+) -> Result<usize> {
+    let mut conn = open_meta_connection(path)?;
+    // Immediate takes the write lock now, so two concurrent re-seals cannot
+    // both pass the "not yet protected" check below.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin re-seal")?;
+    let already: Option<String> = tx
+        .query_row(
+            "SELECT value FROM coffer_meta WHERE key = ?1",
+            params![META_KDF_SALT],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read metadata")?;
+    if already.is_some() {
+        bail!("the database is already passphrase-protected");
+    }
+    // A database with no memories table yet has nothing to re-seal.
+    let table_exists: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memories'",
+        [],
+        |row| row.get(0),
+    )?;
+    let rows = if table_exists == 0 {
+        Vec::new()
+    } else {
+        // A database from before schema_version existed needs the column before it is read.
+        ensure_schema_version_column(&tx).context("migrate memory database")?;
+        tx.prepare(&format!("SELECT {SELECT_COLUMNS} FROM memories"))
+            .context("prepare re-seal")?
+            .query_map([], raw_from_row)
+            .context("query memories for re-seal")?
+            .collect::<rusqlite::Result<Vec<RawRow>>>()
+            .context("read memories for re-seal")?
+    };
+
+    let mut resealed = 0usize;
+    for raw in &rows {
+        let aad = raw_aad(raw)?;
+        let plaintext = old
+            .open(&raw.value_enc, aad.as_bytes())
+            .with_context(|| format!("memory {} failed to decrypt; re-seal rolled back", raw.id))?;
+        let value_enc = new.seal(&plaintext, aad.as_bytes())?;
+        resealed += tx
+            .execute(
+                "UPDATE memories SET value_enc = ?2 WHERE id = ?1",
+                params![raw.id, value_enc],
+            )
+            .context("write re-sealed memory")?;
+    }
+    for (key, value) in meta {
+        tx.execute(
+            "INSERT OR REPLACE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .context("write metadata")?;
+    }
+    // Rekey is the supported move from key file to passphrase, so the source
+    // is switched in the same transaction as the salt and check.
+    tx.execute(
+        "INSERT OR REPLACE INTO coffer_meta (key, value) VALUES (?1, ?2)",
+        params![META_KEY_SOURCE, KeySource::Passphrase.as_str()],
+    )
+    .context("write key source")?;
+    tx.commit().context("commit re-seal")?;
+    Ok(resealed)
 }
 
 /// Legacy (schema 1) associated data. Kept only to read and migrate old rows.
@@ -764,6 +1117,17 @@ fn ensure_schema_version_column(conn: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Return the exclusive end of a search window, clipped to `MAX_SEARCH_SCAN`,
+/// and whether the requested end was clipped.
+fn window_end(offset: usize, limit: usize) -> (usize, bool) {
+    let requested = offset.saturating_add(limit);
+    if requested > MAX_SEARCH_SCAN {
+        (MAX_SEARCH_SCAN, true)
+    } else {
+        (requested, false)
+    }
 }
 
 fn matches_needle(record: &MemoryRecord, needle: &str) -> bool {
@@ -1049,6 +1413,17 @@ mod tests {
         // incomplete rather than being shown an empty, complete-looking page.
         assert!(page.records.is_empty());
         assert!(page.truncated);
+    }
+
+    #[test]
+    fn window_end_clips_to_scan_window() {
+        assert_eq!(window_end(0, 50), (50, false));
+        assert_eq!(window_end(9950, 100), (MAX_SEARCH_SCAN, true));
+        assert_eq!(window_end(9950, 50), (MAX_SEARCH_SCAN, false));
+        // At or past the window the end is not beyond the offset, so the page
+        // is empty; search() returns early for this case.
+        assert_eq!(window_end(10_000, 50), (MAX_SEARCH_SCAN, true));
+        assert_eq!(window_end(usize::MAX, 500), (MAX_SEARCH_SCAN, true));
     }
 
     #[test]
