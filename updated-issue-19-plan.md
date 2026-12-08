@@ -215,21 +215,19 @@ Update only if the action model changes:
 
 ## Open questions
 
-- Should the new variant be a field on `Exec`, or a separate but closely related
-  exec variant?
-- How does the child actually receive the secret without it becoming a raw
-  environment variable value?
-- Does the broker reflect child stdout/stderr back to the agent, or redact/terminate
-  that output differently for a long-lived process?
-- Is the existing `allow_on_untrusted_host` opt-in enough for this variant?
-- Should the first cut support long-running stdio interaction, or start with a
-  constrained one-shot launch with attached stdio?
+- Should env injection be a field on `Exec`, or a closely related exec variant?
+- Should the first cut deliver the secret through an encoded environment value, or
+  through a fixed path or fd mediator instead of a plain var?
+- Should the first cut attach long-running stdio and mirror it to the caller, or
+  start with a constrained one-shot launch with attached stdio?
 
 ## Suggested next step
 
-Before coding, answer the open questions and write down the chosen shape. Then
+Before coding, write down the chosen answers to those three questions, then
 implement the smallest variant that:
 
 - extends `src/config.rs` and `src/actions.rs`
 - keeps `env_clear` and the existing untrusted-host and redaction boundaries
 - does not introduce a separate launch service
+- does not put the raw secret value into the child environment as a plain text
+  variable value

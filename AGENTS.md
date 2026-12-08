@@ -72,7 +72,7 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
   secrets injected into its environment"
   - URL: https://github.com/RabinApps/coffer/issues/19
   - One open issue right now.
-  - See the implementation plan in CLAUDE.md.
+  - See the implementation plan in `updated-issue-19-plan.md`.
 
 ## Work boundaries
 
