@@ -103,6 +103,13 @@ impl ProcessManager {
             if !name.starts_with("coffer-processes") || !name.ends_with(".json") {
                 continue;
             }
+            // Skip state files owned by a broker that is still running, so parallel
+            // brokers do not kill each other's long-lived processes.
+            if let Some(owner_pid) = owner_pid_from_state_filename(name) {
+                if broker_pid_alive(owner_pid) {
+                    continue;
+                }
+            }
             let text = match tokio::fs::read_to_string(&path).await {
                 Ok(text) => text,
                 Err(_) => continue,
@@ -433,6 +440,64 @@ impl ProcessManager {
             Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
+    }
+}
+
+fn owner_pid_from_state_filename(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("coffer-processes")?;
+    let rest = rest.strip_suffix(".json")?;
+    let pid_str = rest.strip_prefix('-')?;
+    if pid_str.is_empty() {
+        return None;
+    }
+    let pid: u32 = pid_str.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn broker_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // kill(pid, 0) succeeds (or EPERM) only if the process exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            return false;
+        }
+    }
+    // Exclude zombies: a dead broker that has not been reaped yet.
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    match output {
+        Ok(output) => {
+            let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn broker_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+        .output();
+    match output {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.split_whitespace()
+                .any(|token| token == pid.to_string())
+        }
+        Err(_) => true,
     }
 }
 
