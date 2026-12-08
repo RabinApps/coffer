@@ -122,8 +122,7 @@ impl Upstream {
     /// service-token headers so a policy that protects every route cannot stop
     /// the proxy from booting, but it does not send the agent bearer token.
     pub async fn health(&self) -> Result<()> {
-        let request = self
-            .with_access_headers(self.client.get(format!("{}/v1/health", self.base)));
+        let request = self.with_access_headers(self.client.get(format!("{}/v1/health", self.base)));
         let response = request
             .send()
             .await
