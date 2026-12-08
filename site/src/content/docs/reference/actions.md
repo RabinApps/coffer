@@ -64,6 +64,59 @@ An exec action cannot combine a secret placeholder with a `{{param.NAME}}`
 placeholder, in `command` or `stdin`. Coffer refuses to load such a config,
 because an agent-chosen parameter could sit next to the secret.
 
+### Long-lived exec actions
+
+Set `"long_lived": true` to start a child that keeps running until it is stopped:
+
+```json
+{
+  "type": "exec",
+  "command": ["/usr/local/bin/worker"],
+  "timeout": 5,
+  "long_lived": true,
+  "max_restarts": 5,
+  "restart_backoff_ms": 1000,
+  "env": [
+    { "name": "APP_TOKEN", "template": "{{value}}" }
+  ]
+}
+```
+
+`/v1/use` returns `process_id`, `pid`, and `status`. Use these endpoints with
+the same agent token:
+
+- `GET /v1/processes/{id}` for status
+- `GET /v1/processes/{id}/ready` for readiness
+- `POST /v1/processes/{id}/restart` to restart
+- `POST /v1/processes/{id}/stop` to stop
+
+Orphaned processes from a previous broker run are cleaned up on startup.
+
+### Per-agent process limits
+
+Each agent may set `process_limits` to bound long-lived processes. All fields
+are optional.
+
+| Field | Default |
+| --- | --- |
+| `max_processes` | 4 |
+| `cpu_seconds` | 60 (RLIMIT_CPU on Unix) |
+| `memory_bytes` | 268435456 (256 MiB). Uses `RLIMIT_AS`; Linux only. |
+| `startup_timeout_ms` | 250 |
+
+CPU rlimits apply on Unix only; startup timeout applies on all platforms.
+
+Example:
+
+```json
+"process_limits": {
+  "max_processes": 2,
+  "cpu_seconds": 30,
+  "memory_bytes": 134217728,
+  "startup_timeout_ms": 500
+}
+```
+
 ### Exec `env` entries
 
 `env` is an optional list of config-authored, secret-sourced environment

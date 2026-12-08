@@ -65,6 +65,10 @@ Follow these steps in order when upgrading from 0.3.0.
 - `coffer --openbao-token-stdin` reads Coffer's OpenBao token at startup.
 - `coffer-memory --passphrase-stdin` and `coffer-memory rekey --to-passphrase`.
 - `allow_on_untrusted_host` on an `exec` action.
+- Per-agent process limits (`max_processes`, `cpu_seconds`, `memory_bytes`,
+  `startup_timeout_ms`).   `memory_bytes` uses `RLIMIT_AS` and is enforced on
+  Linux only; CPU rlimits apply on Unix only, and startup timeout applies on
+  all platforms.
 
 ## [0.3.0] - 2026-12-05
 

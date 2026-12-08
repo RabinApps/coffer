@@ -102,6 +102,11 @@ async fn main() -> Result<()> {
 
     let state = server::AppState::new(store, token)?;
 
+    // Best-effort cleanup of processes left by a previous broker instance.
+    if let Err(error) = state.processes.cleanup_orphans().await {
+        tracing::warn!(%error, "orphan process cleanup failed");
+    }
+
     // Best-effort: renew on startup, then every 12 hours. The config is read
     // again here, so a reload that turned trust off cannot reach a token file.
     match state.config.get() {
@@ -122,7 +127,32 @@ async fn main() -> Result<()> {
         Duration::from_secs(12 * 60 * 60),
     ));
 
-    server::serve(addr, state).await
+    let state_for_shutdown = state.clone();
+    #[cfg(unix)]
+    let terminate_future = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate_future = std::future::pending::<()>();
+    tokio::select! {
+        result = server::serve(addr, state) => result,
+        _ = tokio::signal::ctrl_c() => {
+            if let Err(error) = state_for_shutdown.processes.stop_all().await {
+                tracing::warn!(%error, "process shutdown failed");
+            }
+            Ok(())
+        }
+        _ = terminate_future => {
+            if let Err(error) = state_for_shutdown.processes.stop_all().await {
+                tracing::warn!(%error, "process shutdown failed");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Chooses where the OpenBao token comes from. A token file is only honoured

@@ -49,6 +49,7 @@ mod tests {
                 Agent {
                     token_sha256: hash_token(token),
                     secrets: BTreeMap::new(),
+                    process_limits: crate::config::ProcessLimits::default(),
                 },
             )]),
         }

@@ -4,6 +4,7 @@ use crate::auth::authenticate;
 use crate::config::{ActionSpec, ConfigStore};
 use crate::error::ApiError;
 use crate::openbao::{OpenBaoClient, TokenSource};
+use crate::process::RestartError;
 use crate::redact::Redactor;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub started: Instant,
     /// Slots for running actions; see [`MAX_CONCURRENT_USES`].
     pub uses: Arc<Semaphore>,
+    /// Supervisor for long-lived child processes.
+    pub processes: Arc<crate::process::ProcessManager>,
 }
 
 impl AppState {
@@ -52,12 +55,16 @@ impl AppState {
             // bounced to an attacker-controlled origin.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let processes = Arc::new(crate::process::ProcessManager::new(
+            std::env::temp_dir().join(format!("coffer-processes-{}.json", std::process::id())),
+        ));
         Ok(Self {
             config,
             openbao: Arc::new(openbao),
             action_client,
             started: Instant::now(),
             uses: Arc::new(Semaphore::new(MAX_CONCURRENT_USES)),
+            processes,
         })
     }
 }
@@ -138,6 +145,7 @@ fn busy() -> ApiError {
         detail: Some(format!(
             "too many concurrent uses (limit {MAX_CONCURRENT_USES}); retry shortly"
         )),
+        retry_after: None,
     }
 }
 
@@ -345,18 +353,48 @@ pub async fn use_secret(
     }
     let redactor = Redactor::from_fields(&fields);
 
-    let outcome = match action {
-        ActionSpec::Http { .. } => {
-            run_http(
-                &state.action_client,
-                action,
-                &fields,
-                &request.params,
-                &redactor,
+    let outcome = if let ActionSpec::Exec {
+        long_lived: true, ..
+    } = action
+    {
+        match state
+            .processes
+            .start(
+                &agent_name,
+                action.clone(),
+                fields.clone(),
+                request.params.clone(),
+                agent.process_limits,
             )
             .await
+        {
+            Ok(info) => Ok(serde_json::json!({
+                "process_id": info.id,
+                "pid": info.pid,
+                "status": info.status,
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "long-lived process start failed");
+                Err(crate::actions::ActionFailure {
+                    forbidden: false,
+                    kind: "process_start",
+                })
+            }
         }
-        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
+    } else {
+        match action {
+            ActionSpec::Http { .. } => {
+                run_http(
+                    &state.action_client,
+                    action,
+                    &fields,
+                    &request.params,
+                    &redactor,
+                )
+                .await
+            }
+            ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
+        }
     };
 
     match outcome {
@@ -410,6 +448,99 @@ pub async fn use_secret(
     }
 }
 
+pub async fn process_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(&config, "/v1/processes/{id}", &headers, peer.0).await);
+    };
+    let info = state
+        .processes
+        .status(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true, "process": info })))
+}
+
+pub async fn process_ready(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(
+            refuse_unauthenticated(&config, "/v1/processes/{id}/ready", &headers, peer.0).await,
+        );
+    };
+    let ready = state
+        .processes
+        .ready(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true, "ready": ready })))
+}
+
+pub async fn process_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(
+            refuse_unauthenticated(&config, "/v1/processes/{id}/stop", &headers, peer.0).await,
+        );
+    };
+    state
+        .processes
+        .stop(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn process_restart(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(
+            &config,
+            "/v1/processes/{id}/restart",
+            &headers,
+            peer.0,
+        )
+        .await);
+    };
+    match state.processes.restart(&agent_name, &id).await {
+        Ok(info) => Ok(Json(serde_json::json!({ "ok": true, "process": info }))),
+        Err(error) => {
+            if let Some(restart_error) = error.downcast_ref::<RestartError>() {
+                match restart_error {
+                    RestartError::BackoffNotElapsed { remaining_ms } => {
+                        let seconds = remaining_ms.div_ceil(1000);
+                        Err(ApiError::restart_backoff(seconds.max(1)))
+                    }
+                    RestartError::RestartLimitReached => Err(ApiError::restart_limit_reached()),
+                    RestartError::NotFound => Err(ApiError::not_found()),
+                }
+            } else {
+                Err(ApiError::upstream())
+            }
+        }
+    }
+}
+
 pub async fn renew(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -456,6 +587,10 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
         .route("/v1/secrets", get(secrets))
         .route("/v1/secrets/{name}", get(secret_meta))
         .route("/v1/use", post(use_secret))
+        .route("/v1/processes/{id}", get(process_status))
+        .route("/v1/processes/{id}/ready", get(process_ready))
+        .route("/v1/processes/{id}/stop", post(process_stop))
+        .route("/v1/processes/{id}/restart", post(process_restart))
         .route("/v1/token/renew", post(renew))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);

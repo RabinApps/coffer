@@ -115,6 +115,48 @@ pub struct Agent {
     pub token_sha256: String,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretSpec>,
+    #[serde(default)]
+    pub process_limits: ProcessLimits,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessLimits {
+    #[serde(default = "default_max_processes")]
+    pub max_processes: u32,
+    #[serde(default = "default_cpu_seconds")]
+    pub cpu_seconds: u64,
+    #[serde(default = "default_memory_bytes")]
+    pub memory_bytes: u64,
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+}
+
+fn default_max_processes() -> u32 {
+    4
+}
+
+fn default_cpu_seconds() -> u64 {
+    60
+}
+
+fn default_memory_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_startup_timeout_ms() -> u64 {
+    250
+}
+
+impl Default for ProcessLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: default_max_processes(),
+            cpu_seconds: default_cpu_seconds(),
+            memory_bytes: default_memory_bytes(),
+            startup_timeout_ms: default_startup_timeout_ms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -179,6 +221,16 @@ pub enum ActionSpec {
         /// host. Without it, `exec` is refused unless `trusted_host` is true.
         #[serde(default)]
         allow_on_untrusted_host: bool,
+        /// When true, the action launches a long-lived child process instead of
+        /// running to completion. The process keeps running until stopped.
+        #[serde(default)]
+        long_lived: bool,
+        /// Maximum number of automatic or manual restarts allowed.
+        #[serde(default = "default_max_restarts")]
+        max_restarts: u32,
+        /// Initial backoff between restarts, in milliseconds.
+        #[serde(default = "default_restart_backoff_ms")]
+        restart_backoff_ms: u64,
         /// Config-authored, secret-sourced environment entries.
         ///
         /// Each entry is rendered from secret fields only and applied after
@@ -267,6 +319,14 @@ pub fn validate_env_entries(entries: &[EnvEntry]) -> Result<()> {
     Ok(())
 }
 
+fn default_max_restarts() -> u32 {
+    5
+}
+
+fn default_restart_backoff_ms() -> u64 {
+    1000
+}
+
 pub fn validate_timeout(timeout: f64) -> Result<()> {
     if !timeout.is_finite() || timeout <= 0.0 {
         bail!("timeout must be a positive number");
@@ -316,6 +376,9 @@ impl ActionSpec {
                 stdin,
                 timeout,
                 allow_on_untrusted_host,
+                long_lived: _,
+                max_restarts: _,
+                restart_backoff_ms: _,
                 env,
                 ..
             } => {
@@ -469,6 +532,7 @@ mod tests {
             "agent".to_string(),
             Agent {
                 token_sha256: "a".repeat(64),
+                process_limits: ProcessLimits::default(),
                 secrets: BTreeMap::from([(
                     "demo".to_string(),
                     SecretSpec {
@@ -485,6 +549,9 @@ mod tests {
                                 allow_params: false,
                                 timeout: 30.0,
                                 allow_on_untrusted_host: false,
+                                long_lived: false,
+                                max_restarts: 5,
+                                restart_backoff_ms: 1000,
                                 env: Vec::new(),
                             },
                         )]),
@@ -525,6 +592,9 @@ mod tests {
             allow_params: true,
             timeout,
             allow_on_untrusted_host: false,
+            long_lived: false,
+            max_restarts: 5,
+            restart_backoff_ms: 1000,
             env: Vec::new(),
         }
     }

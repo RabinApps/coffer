@@ -138,11 +138,13 @@ fn json_rejection(rejection: JsonRejection) -> ApiError {
             status,
             code: "unsupported_media_type",
             detail: Some("content-type must be application/json".to_string()),
+            retry_after: None,
         },
         _ => ApiError {
             status,
             code: "bad_request",
             detail: Some("request body is not valid JSON for this endpoint".to_string()),
+            retry_after: None,
         },
     }
 }

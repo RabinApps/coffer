@@ -403,6 +403,27 @@ processes running as the same local user.
   placeholders. The rendered value becomes a real environment variable in the
   child process and is readable through `/proc` and similar mechanisms by the
   same user or root; Coffer only keeps it out of its own logs and results.
+- `long_lived`: when true, `/v1/use` starts a long-lived child process and
+  returns `process_id`, `pid`, and `status`. Use the process endpoints above
+  to inspect, restart, or stop it. Orphaned processes from a previous broker
+  run are cleaned up on startup. Optional restart controls on the action:
+  `max_restarts` (default 5) and `restart_backoff_ms` (default 1000).
+- `process_limits` (per agent, optional): limits for long-lived processes.
+  Fields and defaults:
+  - `max_processes`: 4
+  - `cpu_seconds`: 60 (RLIMIT_CPU on Unix)
+  - `memory_bytes`: 268435456 (256 MiB). Uses `RLIMIT_AS`; Linux only.
+  - `startup_timeout_ms`: 250
+  CPU rlimits apply on Unix only; startup timeout applies on all platforms.
+  Example:
+  ```json
+  "process_limits": {
+    "max_processes": 2,
+    "cpu_seconds": 30,
+    "memory_bytes": 134217728,
+    "startup_timeout_ms": 500
+  }
+  ```
 
 ## API
 
@@ -412,6 +433,10 @@ processes running as the same local user.
 | `GET` | `/v1/secrets` | agent | List allowed secrets and actions (metadata only). |
 | `GET` | `/v1/secrets/{name}` | agent | Metadata for one secret (never the value). |
 | `POST` | `/v1/use` | agent | Execute an action. |
+| `GET` | `/v1/processes/{id}` | agent | Status of a long-lived process. |
+| `GET` | `/v1/processes/{id}/ready` | agent | Readiness of a long-lived process. |
+| `POST` | `/v1/processes/{id}/restart` | agent | Restart a long-lived process. |
+| `POST` | `/v1/processes/{id}/stop` | agent | Stop a long-lived process. |
 | `POST` | `/v1/token/renew` | agent | Renew Coffer's OpenBao token. |
 
 `POST /v1/use` body:

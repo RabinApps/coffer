@@ -452,6 +452,9 @@ mod tests {
             allow_params: false,
             timeout: 0.5,
             allow_on_untrusted_host: false,
+            long_lived: false,
+            max_restarts: 5,
+            restart_backoff_ms: 1000,
             env: Vec::new(),
         };
         let redactor = Redactor::from_fields(&BTreeMap::new());
@@ -544,6 +547,9 @@ mod tests {
             allow_params: false,
             timeout: 5.0,
             allow_on_untrusted_host: false,
+            long_lived: false,
+            max_restarts: 5,
+            restart_backoff_ms: 1000,
             env: vec![EnvEntry {
                 name: "APP_TOKEN".to_string(),
                 template: "{{field.token}}".to_string(),

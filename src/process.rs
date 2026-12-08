@@ -1,0 +1,564 @@
+use crate::config::{validate_env_entries, ActionSpec, EnvEntry, ProcessLimits};
+use crate::render::{render, Encoding};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::time::sleep;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub id: String,
+    pub pid: u32,
+    pub status: String,
+    pub started_at_unix: u64,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedProcess {
+    pid: u32,
+}
+
+struct ProcessRecord {
+    id: String,
+    agent: String,
+    action: ActionSpec,
+    fields: BTreeMap<String, Value>,
+    params: BTreeMap<String, serde_json::Value>,
+    pid: u32,
+    started_at_unix: u64,
+    status: String,
+    exit_code: Option<i32>,
+    max_restarts: u32,
+    restart_backoff: Duration,
+    restart_count: u32,
+    last_restart: Option<Instant>,
+    limits: ProcessLimits,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+#[derive(Debug)]
+pub enum RestartError {
+    BackoffNotElapsed { remaining_ms: u64 },
+    RestartLimitReached,
+    NotFound,
+}
+
+impl std::fmt::Display for RestartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BackoffNotElapsed { .. } => write!(f, "restart backoff not elapsed"),
+            Self::RestartLimitReached => write!(f, "restart limit reached"),
+            Self::NotFound => write!(f, "unknown process"),
+        }
+    }
+}
+
+impl std::error::Error for RestartError {}
+
+#[derive(Clone)]
+pub struct ProcessManager {
+    inner: Arc<ProcessManagerInner>,
+}
+
+struct ProcessManagerInner {
+    records: Mutex<BTreeMap<String, ProcessRecord>>,
+    state_file: PathBuf,
+    counter: Mutex<u64>,
+}
+
+impl ProcessManager {
+    pub fn new(state_file: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(ProcessManagerInner {
+                records: Mutex::new(BTreeMap::new()),
+                state_file,
+                counter: Mutex::new(0),
+            }),
+        }
+    }
+
+    pub async fn cleanup_orphans(&self) -> Result<()> {
+        let directory = self
+            .inner
+            .state_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut entries = match tokio::fs::read_dir(directory).await {
+            Ok(entries) => entries,
+            Err(_) => return Ok(()),
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = match path.file_name().and_then(|value| value.to_str()) {
+                Some(name) => name,
+                None => continue,
+            };
+            if !name.starts_with("coffer-processes") || !name.ends_with(".json") {
+                continue;
+            }
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
+            let pids: Vec<u32> = serde_json::from_str::<Vec<PersistedProcess>>(&text)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.pid)
+                .collect();
+            for pid in pids {
+                kill_process_group(pid).await;
+            }
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        Ok(())
+    }
+
+    pub async fn start(
+        &self,
+        agent: &str,
+        action: ActionSpec,
+        fields: BTreeMap<String, Value>,
+        params: BTreeMap<String, serde_json::Value>,
+        limits: ProcessLimits,
+    ) -> Result<ProcessInfo> {
+        let ActionSpec::Exec { .. } = &action else {
+            bail!("process start requires an exec action");
+        };
+
+        {
+            let mut guard = self.inner.records.lock().await;
+            // Reap exited children so the count reflects live processes.
+            for record in guard
+                .values_mut()
+                .filter(|r| r.agent == agent && r.status == "running")
+            {
+                let mut child_guard = record.child.lock().await;
+                if let Some(child) = child_guard.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        record.status = "exited".to_string();
+                        record.exit_code = status.code();
+                    }
+                }
+            }
+            let running = guard
+                .values()
+                .filter(|r| r.agent == agent && r.status == "running")
+                .count();
+            if running >= limits.max_processes as usize {
+                bail!("per-agent process limit reached");
+            }
+        }
+
+        let child = spawn_long_lived(&action, &fields, &params, limits).await?;
+        let pid = child.id().ok_or_else(|| anyhow::anyhow!("missing pid"))?;
+
+        let ActionSpec::Exec {
+            max_restarts: action_max_restarts,
+            restart_backoff_ms: action_restart_backoff_ms,
+            ..
+        } = &action
+        else {
+            bail!("process start requires an exec action");
+        };
+        let action_max_restarts = *action_max_restarts;
+        let action_restart_backoff = Duration::from_millis(*action_restart_backoff_ms);
+
+        let id = self.next_id().await;
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let child = Arc::new(Mutex::new(Some(child)));
+        let record = ProcessRecord {
+            id: id.clone(),
+            agent: agent.to_string(),
+            action,
+            fields,
+            params,
+            pid,
+            started_at_unix,
+            status: "running".to_string(),
+            exit_code: None,
+            max_restarts: action_max_restarts,
+            restart_backoff: action_restart_backoff,
+            restart_count: 0,
+            last_restart: None,
+            limits,
+            child: child.clone(),
+        };
+
+        self.inner.records.lock().await.insert(id.clone(), record);
+        self.persist_pid(pid).await;
+
+        if action_max_restarts > 0 {
+            let manager = self.clone();
+            let monitor_id = id.clone();
+            let monitor_agent = agent.to_string();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let status = match manager.status(&monitor_agent, &monitor_id).await {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    };
+                    if status.status == "stopped" || status.status == "failed" {
+                        break;
+                    }
+                    if status.status == "exited" {
+                        let backoff = manager
+                            .effective_restart_backoff(&monitor_id)
+                            .await
+                            .unwrap_or(action_restart_backoff);
+                        tokio::time::sleep(backoff).await;
+                        if manager.restart(&monitor_agent, &monitor_id).await.is_err() {
+                            let mut guard = manager.inner.records.lock().await;
+                            if let Some(record) = guard.get_mut(&monitor_id) {
+                                record.status = "failed".to_string();
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(ProcessInfo {
+            id,
+            pid,
+            status: "running".to_string(),
+            started_at_unix,
+            exit_code: None,
+        })
+    }
+
+    pub async fn stop(&self, agent: &str, id: &str) -> Result<()> {
+        let mut guard = self.inner.records.lock().await;
+        let record = guard
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        if let Some(child) = record.child.lock().await.take() {
+            let mut child = child;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        kill_process_group(record.pid).await;
+        record.status = "stopped".to_string();
+        let pid = record.pid;
+        drop(guard);
+        self.remove_pid(pid).await;
+        Ok(())
+    }
+
+    pub async fn restart(&self, agent: &str, id: &str) -> Result<ProcessInfo> {
+        let (
+            old_pid,
+            action,
+            fields,
+            params,
+            max_restarts,
+            restart_backoff,
+            restart_count,
+            last_restart,
+            record_limits,
+        ) = {
+            let guard = self.inner.records.lock().await;
+            let record = guard.get(id).ok_or(RestartError::NotFound)?;
+            if record.agent != agent {
+                return Err(RestartError::NotFound.into());
+            }
+            (
+                record.pid,
+                record.action.clone(),
+                record.fields.clone(),
+                record.params.clone(),
+                record.max_restarts,
+                record.restart_backoff,
+                record.restart_count,
+                record.last_restart,
+                record.limits,
+            )
+        };
+
+        if restart_count >= max_restarts {
+            return Err(RestartError::RestartLimitReached.into());
+        }
+        // Exponential backoff: each restart waits twice as long as the last,
+        // capped at 30 seconds.
+        let effective_backoff = restart_backoff
+            .saturating_mul(1u32 << restart_count.min(5))
+            .min(Duration::from_secs(30));
+        if let Some(last) = last_restart {
+            let elapsed = last.elapsed();
+            if elapsed < effective_backoff {
+                let remaining = effective_backoff - elapsed;
+                return Err(RestartError::BackoffNotElapsed {
+                    remaining_ms: remaining.as_millis() as u64,
+                }
+                .into());
+            }
+        }
+
+        // Stop the old child first.
+        kill_process_group(old_pid).await;
+        self.remove_pid(old_pid).await;
+        {
+            let mut guard = self.inner.records.lock().await;
+            if let Some(record) = guard.get_mut(id) {
+                if let Some(child) = record.child.lock().await.take() {
+                    let mut child = child;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                record.status = "restarting".to_string();
+            }
+        }
+
+        let child = spawn_long_lived(&action, &fields, &params, record_limits).await?;
+        let new_pid = child.id().ok_or_else(|| anyhow::anyhow!("missing pid"))?;
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut guard = self.inner.records.lock().await;
+        let record = guard.get_mut(id).ok_or(RestartError::NotFound)?;
+        record.pid = new_pid;
+        record.status = "running".to_string();
+        record.exit_code = None;
+        record.started_at_unix = started_at_unix;
+        record.restart_count += 1;
+        record.last_restart = Some(Instant::now());
+        record.child = Arc::new(Mutex::new(Some(child)));
+        self.persist_pid(new_pid).await;
+
+        Ok(ProcessInfo {
+            id: id.to_string(),
+            pid: new_pid,
+            status: "running".to_string(),
+            started_at_unix,
+            exit_code: None,
+        })
+    }
+
+    pub async fn status(&self, agent: &str, id: &str) -> Result<ProcessInfo> {
+        let mut guard = self.inner.records.lock().await;
+        let record = guard
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        if record.status == "running" {
+            let mut child_guard = record.child.lock().await;
+            if let Some(child) = child_guard.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    record.status = "exited".to_string();
+                    record.exit_code = status.code();
+                }
+            }
+        }
+        Ok(ProcessInfo {
+            id: record.id.clone(),
+            pid: record.pid,
+            status: record.status.clone(),
+            started_at_unix: record.started_at_unix,
+            exit_code: record.exit_code,
+        })
+    }
+
+    pub async fn ready(&self, agent: &str, id: &str) -> Result<bool> {
+        let info = self.status(agent, id).await?;
+        Ok(info.status == "running")
+    }
+
+    pub async fn effective_restart_backoff(&self, id: &str) -> Option<Duration> {
+        let guard = self.inner.records.lock().await;
+        let record = guard.get(id)?;
+        Some(
+            record
+                .restart_backoff
+                .saturating_mul(1u32 << record.restart_count.min(5))
+                .min(Duration::from_secs(30)),
+        )
+    }
+
+    pub async fn stop_all(&self) -> Result<()> {
+        let ids: Vec<(String, String)> = {
+            let guard = self.inner.records.lock().await;
+            guard
+                .iter()
+                .map(|(id, record)| (record.agent.clone(), id.clone()))
+                .collect()
+        };
+        for (agent, id) in ids {
+            let _ = self.stop(&agent, &id).await;
+        }
+        Ok(())
+    }
+
+    async fn next_id(&self) -> String {
+        let mut counter = self.inner.counter.lock().await;
+        *counter += 1;
+        format!("proc-{}-{}", std::process::id(), *counter)
+    }
+
+    async fn persist_pid(&self, pid: u32) {
+        let mut pids = self.read_pids().await;
+        pids.push(PersistedProcess { pid });
+        if let Ok(text) = serde_json::to_string(&pids) {
+            let _ = tokio::fs::write(&self.inner.state_file, text).await;
+        }
+    }
+
+    async fn remove_pid(&self, pid: u32) {
+        let mut pids = self.read_pids().await;
+        pids.retain(|item| item.pid != pid);
+        if let Ok(text) = serde_json::to_string(&pids) {
+            let _ = tokio::fs::write(&self.inner.state_file, text).await;
+        }
+    }
+
+    async fn read_pids(&self) -> Vec<PersistedProcess> {
+        match tokio::fs::read_to_string(&self.inner.state_file).await {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+async fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = tokio::process::Command::new("kill")
+            .arg("-9")
+            .arg(format!("-{}", pid))
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .status()
+            .await;
+    }
+}
+
+async fn spawn_long_lived(
+    action: &ActionSpec,
+    fields: &BTreeMap<String, serde_json::Value>,
+    params: &BTreeMap<String, serde_json::Value>,
+    limits: ProcessLimits,
+) -> Result<tokio::process::Child> {
+    let ActionSpec::Exec {
+        command,
+        allow_params,
+        env,
+        long_lived,
+        ..
+    } = action
+    else {
+        bail!("process start requires an exec action");
+    };
+    if !long_lived {
+        bail!("exec action is not marked long_lived");
+    }
+
+    validate_env_entries(env)?;
+
+    let program = command
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing command"))?;
+    let args: Vec<String> = command[1..]
+        .iter()
+        .map(|argument| render(argument, fields, params, *allow_params, true, Encoding::Raw))
+        .collect::<Result<_>>()?;
+
+    let env_entries: Vec<(String, String)> = env
+        .iter()
+        .map(|entry: &EnvEntry| {
+            let value = render(&entry.template, fields, params, false, true, Encoding::Raw)?;
+            Ok((entry.name.clone(), value))
+        })
+        .collect::<Result<_>>()?;
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args);
+    cmd.env_clear();
+    cmd.env(
+        "PATH",
+        "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    );
+    cmd.env(
+        "HOME",
+        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
+    );
+    cmd.env("LANG", "en_US.UTF-8");
+    cmd.envs(env_entries);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(move || {
+            let cpu = libc::rlimit {
+                rlim_cur: limits.cpu_seconds as libc::rlim_t,
+                rlim_max: limits.cpu_seconds as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mem = libc::rlimit {
+                    rlim_cur: limits.memory_bytes as libc::rlim_t,
+                    rlim_max: limits.memory_bytes as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &mem) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().context("spawn long-lived process")?;
+
+    let wait_for = Duration::from_millis(limits.startup_timeout_ms.min(5000));
+    let deadline = Instant::now() + wait_for;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = child.kill().await;
+                bail!("process exited during startup: {status}");
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => {
+                let _ = child.kill().await;
+                return Err(error.into());
+            }
+        }
+    }
+
+    Ok(child)
+}
