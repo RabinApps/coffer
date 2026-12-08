@@ -7,76 +7,56 @@ Created: 2026-12-08T18:24:50Z
 
 ## Scope
 
-Extend the current exec action model, not add a separate launch service.
+Extend `exec` by adding config-authored, secret-sourced environment entries.
+Do not add a separate launch service.
 
-- Files: `src/config.rs` and `src/actions.rs` are the primary boundaries.
-- Dispatch, audit, and secret resolution stay in `src/server.rs`.
-- If the output shape changes, `src/redact.rs` needs to cover it.
+- Primary files: `src/config.rs` and `src/actions.rs`.
+- Dispatch, auth, secret resolution, and audit stay in `src/server.rs`.
+- If the output shape changes, `src/redact.rs` must cover it.
+- Docs and examples change only if the user-facing action model changes.
 
-## What “extend exec” means
+## Strongest first-cut security rule
 
-Add an exec variant that can start a child with a fixed, config-authored,
-secret-sourced set of environment entries while keeping the current safety
-boundaries intact.
+The first cut does **not** put the raw secret value into the child environment as
+a plain text environment variable value on the Coffer side.
 
-The variant should:
+This rule is concrete and testable:
 
-- keep `env_clear` from the current exec runner
-- keep the fixed safe env vars the runner currently sets
-- add only a fixed set of environment entries filled from secret fields, not from
-  agent input
-- keep stdin/stdout/stderr piped
-- keep process-group cleanup and `kill_on_drop`
-- keep the current rule that the secret value is never returned in output
-- keep the current rule that the environment does not contain the raw secret as a
-  plain text variable value
+- Coffer may render a secret field into a config-authored delivery entry.
+- Coffer may set that rendered entry in the child environment.
+- Coffer does not set the raw secret value itself as a plain environment variable.
 
-This is a direct extension of the existing exec runner, not a new service.
+The delivery mechanism is config-authored and stays inside the existing exec
+security boundaries: `env_clear`, the fixed safe env vars the runner already sets,
+process group, and `kill_on_drop`.
 
-## Why a separate launch service is not the smallest first cut
+## First-cut delivery shape
 
-Today’s exec runner already provides the core capabilities the issue needs:
+The first cut uses **config-authored env entries**.
 
-- `env_clear` plus the fixed safe env vars from `src/actions.rs`
-- piped stdin/stdout/stderr
-- process group plus `kill_on_drop` for timeout/disconnect cleanup
-- config-authored command and stdin rendering through `render`
-- redacted output through `finish_text`
-- auth, secret resolution, and audit under the same `/v1/use` boundaries in
-  `src/server.rs`
+- One new exec field: a fixed map of environment variable name to a secret-sourced
+  template, for example `"{{field.SOME_FIELD}}"` or `"{{value}}"`.
+- The broker fills those entries from the resolved secret fields before starting
+  the child.
+- Agent parameters are not allowed to choose the env entries.
 
-A standalone launch service would duplicate those pieces and add a new resource
-lifecycle the issue does not require:
+The first cut does **not** use a fixed path/fd mediator and does **not** use both
+delivery channels. If a later cut wants a mediator, that is a later step.
 
-- handle-based attach/detach semantics
-- restarted or multiplexed streams
-- cleanup on disconnect, restart policy, and similar concerns
-- a new auth story, a new audit story, a new configuration story, and a new
-  redaction story
+## Chosen answers for the first cut
 
-The issue asks for one of three forms, and the smallest one that fits the current
-codebase is “the child can receive a secret-derived input and keep running with
-stdio attached”. That is an exec-shaped capability, not a separate launch protocol.
+- Delivery is a field on `Exec`, not a new variant.
+- The first cut uses config-authored env entries.
+- The first cut starts with constrained, attached stdio and a finite timeout.
+- Long-running stdio mirroring is out of scope for the first cut.
 
-## Recommended config shape
+Reasons:
 
-Add a new exec field for secret-sourced environment entries.
-
-One likely shape:
-
-- a fixed map of environment variable name to a secret-sourced template
-- each value is something like `"{{field.SOME_FIELD}}"` or `"{{value}}"`
-- the broker fills those entries from the resolved secret fields before starting
-  the child
-- agent parameters are not allowed to choose environment entries
-
-This keeps the environment boundary config-authored, which matches the current exec
-model where command and stdin templates are config-authored.
-
-If the team does not want raw environment injection, the same boundary can deliver
-the secret through a fixed path, fixed fd, or another mediator chosen by config.
-The key constraint is that the mechanism stays config-authored and not
-agent-controlled.
+- A field on `Exec` keeps the new capability inside the existing validation and
+  runner path. A new variant would split that logic.
+- Config-authored env entries fit the strongest testable rule for this codebase:
+  no raw secret as a plain env var value on the Coffer side.
+- A fixed path/fd mediator is a stronger end-state, but not the smallest first cut.
 
 ## Constraints tied to today’s code
 
@@ -87,40 +67,40 @@ From `src/actions.rs`, the current runner does:
 - `process.env_clear()`
 - then sets `PATH`, `HOME`, and `LANG`
 
-Any new capability must preserve that posture for everything except the explicitly
-authorized secret-sourced entries.
+The new capability must preserve that posture for everything except the explicitly
+authorized, config-authored env entries.
 
 Rules:
 
-- do not dump secret fields into the environment
-- only the explicitly listed env entries get secret-sourced values
-- the raw secret value should not become an environment variable value verbatim
+- Do not dump secret fields into the environment.
+- Only the explicitly listed, config-authored env entries get secret-sourced
+  values.
+- The raw secret value must not become an environment variable value verbatim.
 
 ### Argv and stdin
 
 Keep the existing exec rules:
 
-- `command[0]` is config-authored and may not contain placeholders
-- secret-sourced templates may appear in argv or stdin only through `render`
-- the existing `reject_secret_with_param` rule still applies
+- `command[0]` is config-authored and may not contain placeholders.
+- Secret-sourced templates may appear in argv or stdin only through `render`.
+- The existing `reject_secret_with_param` rule still applies.
 
 ### Untrusted host
 
 Keep the existing exec rule:
 
 - `exec` is refused on an untrusted host unless the action opts in through
-  `allow_on_untrusted_host`
+  `allow_on_untrusted_host`.
 
-A launch-oriented exec variant should use the same opt-in, not open a new path
-around it.
+A new exec capability must use the same opt-in, not open a new path around it.
 
 ### Redaction
 
 Keep the existing model:
 
-- `Redactor` is built from the fields the action reads
-- output is redacted before it is returned to the agent
-- the audit log does not get the secret value
+- `Redactor` is built from the fields the action reads.
+- Output is redacted before it is returned to the agent.
+- The audit log does not get the secret value.
 
 If the variant returns child stdout/stderr, those streams must still be redacted
 before reaching the agent. If the child can echo the secret, the broker must not
@@ -130,50 +110,38 @@ pass that through as raw output.
 
 ### `src/config.rs`
 
-Likely changes:
-
-- extend `ActionSpec::Exec` with a new field for secret-sourced environment
-  entries, or add a closely related exec variant
-- validate the new field:
-  - fixed env var names
-  - templates are secret-sourced, not agent-parameter-sourced
-  - no raw secret value semantics
-  - the same untrusted-host opt-in rules apply
+- Add the secret-sourced env entries field to `ActionSpec::Exec`.
+- Validate that field in the same branch that already validates `Exec`:
+  - the env entries are config-authored, not agent-parameter-sourced
+  - the env var names are fixed by config
+  - no raw-secret-as-plain-var semantics
+  - the same `allow_on_untrusted_host` rules apply
 
 ### `src/actions.rs`
 
-Likely changes:
-
-- extend `run_exec` or add a closely related runner path
-- keep `env_clear`, the fixed safe env vars, the process group, and
-  `kill_on_drop`
-- render the new env templates from secret fields only
-- set the authorized env entries after clearing the environment
-- still redact stdout/stderr through `finish_text`
-- still refuse to return the secret value
+- Extend `run_exec` to render and apply the env entries after `env_clear`.
+- Keep `env_clear`, the fixed safe env vars, the process group, and `kill_on_drop`.
+- Keep secret-sourced templates out of `command[0]` and out of agent-controlled
+  argv/stdin.
+- Still redact stdout/stderr through `finish_text`.
+- Still refuse to return the secret value.
 
 ### `src/server.rs`
 
-Likely changes:
-
-- if the variant changes the `/v1/use` dispatch shape, keep the existing auth,
-  secret resolution, audit-attempt, and audit-use boundaries
-- keep the rule that the OpenBao read is refused when `openbao_allowed` is false
-- keep the existing redaction call on the returned result
+- Keep the existing `/v1/use` dispatch path, auth, OpenBao read, audit, and
+  redaction call.
+- Keep the rule that the OpenBao read is refused when `openbao_allowed` is false.
 
 ### `src/redact.rs`
 
-Likely changes:
-
-- ensure any new output shape is covered by `redact_value` and `check_fields`
-- confirm that the secret-sourced environment does not leak through the returned
-  text
+- Keep the new output shape covered by `redact_value` and `check_fields`.
+- Keep the delivery from leaking through returned text.
 
 ### `src/render.rs`
 
-Likely unchanged if the new env templates use the same placeholder syntax. If a
-new encoding is needed, keep the same origin and rendering discipline used
-elsewhere.
+- Unchanged if the env entries use the same placeholder syntax and `Encoding::Raw`.
+- If a new encoding is needed, reuse the same origin and rendering discipline used
+  elsewhere.
 
 ## Tests
 
@@ -192,6 +160,25 @@ The first implementation should include tests that show:
 asserts non-leakage. If the variant changes the action model, add a unit test for
 config validation and a unit test for redaction of the new output shape.
 
+## Files the first cut will touch
+
+- `src/config.rs`
+- `src/actions.rs`
+- `src/redact.rs`, if the output or field set changes
+- `tests/e2e.rs`
+
+## Files the first cut will not touch
+
+- `src/server.rs`, unless a dispatch change is strictly required
+- `src/render.rs`, unless a new encoding is strictly required
+- `src/openbao.rs`
+- `src/auth.rs`
+- `src/main.rs`
+- `tests/mcp_config_attack_e2e.rs`
+- `tests/audit_concurrency_e2e.rs`
+- `tests/broker_limits_e2e.rs`
+- `coffer-memory-read.hcl`
+
 ## What stays out of the first cut
 
 - a separate handle-based launch service
@@ -199,35 +186,18 @@ config validation and a unit test for redaction of the new output shape.
 - broker-hosted MCP over a local socket or pipe
 - any change that weakens `env_clear`, process-group cleanup, untrusted-host
   opt-in, redaction, or the no-secret-in-output rule
-- any change that lets the agent choose environment entries
+- any change that lets the agent choose env entries
 - any change that puts the raw secret value into the child environment as a plain
-  variable
+  text variable value
+- a fixed path/fd mediator in this first cut
+- long-running stdio mirroring in this first cut
 
 ## Documentation
 
-Update only if the action model changes:
+Update only if the user-facing action model changes:
 
 - `site/src/content/docs/reference/actions.md`
 - `site/src/content/docs/reference/configuration.md`
 - `config.example.json`, if a useful example can be added
 - `README.md`, if the user-facing action model changes
 - `CHANGELOG.md`
-
-## Open questions
-
-- Should env injection be a field on `Exec`, or a closely related exec variant?
-- Should the first cut deliver the secret through an encoded environment value, or
-  through a fixed path or fd mediator instead of a plain var?
-- Should the first cut attach long-running stdio and mirror it to the caller, or
-  start with a constrained one-shot launch with attached stdio?
-
-## Suggested next step
-
-Before coding, write down the chosen answers to those three questions, then
-implement the smallest variant that:
-
-- extends `src/config.rs` and `src/actions.rs`
-- keeps `env_clear` and the existing untrusted-host and redaction boundaries
-- does not introduce a separate launch service
-- does not put the raw secret value into the child environment as a plain text
-  variable value

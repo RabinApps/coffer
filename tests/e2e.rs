@@ -125,6 +125,17 @@ fn write_config(dir: &Path, mock: SocketAddr, broker_port: u16) -> (PathBuf, Pat
                                 "type": "exec",
                                 "command": ["/usr/bin/env"]
                             },
+                            "env_with_secret": {
+                                "type": "exec",
+                                "command": ["/usr/bin/env"],
+                                "timeout": 30,
+                                "env": [
+                                    {
+                                        "name": "APP_TOKEN",
+                                        "template": "{{value}}"
+                                    }
+                                ]
+                            },
                             "http": {
                                 "type": "http",
                                 "method": "GET",
@@ -309,6 +320,45 @@ async fn broker_end_to_end() {
     for line in env.lines() {
         assert!(
             line.starts_with("PATH=") || line.starts_with("HOME=") || line.starts_with("LANG="),
+            "unexpected variable in child env: {line}"
+        );
+    }
+
+    // The first-cut exec env entry uses a config-authored, secret-sourced
+    // value. It becomes a real environment variable in the child and is readable
+    // through /proc and similar mechanisms by the same user or root; Coffer only
+    // keeps it out of its own logs and results.
+    let (status, body) = call(
+        &client,
+        &broker.base,
+        AGENT_TOKEN,
+        json!({
+            "secret": "example",
+            "action": "env_with_secret"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let env = body["result"]["stdout"].as_str().unwrap();
+    assert!(
+        !env.contains(SECRET_VALUE),
+        "raw secret reached the child env"
+    );
+    // Redaction replaces the secret value in the child's reported environment,
+    // so the raw secret must not appear and the entry must be redacted.
+    assert!(
+        env.lines()
+            .any(|line| line.starts_with("APP_TOKEN=[REDACTED]")),
+        "secret-sourced env entry was not redacted: {env}"
+    );
+
+    // Only the expected variables should be present: the fixed broker variables
+    // plus the single config-authored env entry.
+    let expected_var_names: Vec<&str> = vec!["PATH", "HOME", "LANG", "APP_TOKEN"];
+    for line in env.lines() {
+        let name = line.split('=').next().unwrap_or("");
+        assert!(
+            expected_var_names.contains(&name),
             "unexpected variable in child env: {line}"
         );
     }

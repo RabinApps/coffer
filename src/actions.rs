@@ -1,4 +1,4 @@
-use crate::config::ActionSpec;
+use crate::config::{validate_env_entries, ActionSpec, EnvEntry};
 use crate::redact::Redactor;
 use crate::render::{ensure_same_origin, render, Encoding};
 use regex::Regex;
@@ -75,7 +75,16 @@ pub fn exposed_fields(action: &ActionSpec) -> BTreeSet<String> {
             .chain(headers.values())
             .chain(body.iter())
             .collect(),
-        ActionSpec::Exec { command, stdin, .. } => command.iter().chain(stdin.iter()).collect(),
+        ActionSpec::Exec {
+            command,
+            stdin,
+            env,
+            ..
+        } => command
+            .iter()
+            .chain(stdin.iter())
+            .chain(env.iter().map(|entry| &entry.template))
+            .collect(),
     };
 
     let mut fields = BTreeSet::new();
@@ -277,6 +286,7 @@ pub async fn run_exec(
         stdin,
         allow_params,
         timeout,
+        env,
         ..
     } = action
     else {
@@ -302,6 +312,24 @@ pub async fn run_exec(
         None => None,
     };
 
+    // Validate the full env-entry list before any value can reach the child
+    // process.
+    validate_env_entries(env).map_err(|_| ActionFailure::failed("invalid_env_entry"))?;
+
+    // Environment entries are config-authored secret-sourced values. They are
+    // rendered from secret fields only and applied after `env_clear`, after the
+    // fixed safe environment variables the broker sets. The rendered value
+    // becomes a real environment variable in the child and is readable through
+    // `/proc` and similar mechanisms by the same user or root.
+    let env_entries: Vec<(String, String)> = env
+        .iter()
+        .map(|entry: &EnvEntry| {
+            let value = render(&entry.template, fields, params, false, true, Encoding::Raw)
+                .map_err(render_failure)?;
+            Ok((entry.name.clone(), value))
+        })
+        .collect::<Result<Vec<_>, ActionFailure>>()?;
+
     let deadline = timeout_of(*timeout)?;
 
     let mut process = tokio::process::Command::new(program);
@@ -316,6 +344,7 @@ pub async fn run_exec(
         std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
     );
     process.env("LANG", "en_US.UTF-8");
+    process.envs(env_entries);
     process
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -423,6 +452,7 @@ mod tests {
             allow_params: false,
             timeout: 0.5,
             allow_on_untrusted_host: false,
+            env: Vec::new(),
         };
         let redactor = Redactor::from_fields(&BTreeMap::new());
 
@@ -514,10 +544,14 @@ mod tests {
             allow_params: false,
             timeout: 5.0,
             allow_on_untrusted_host: false,
+            env: vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{field.token}}".to_string(),
+            }],
         };
         assert_eq!(
             exposed_fields(&exec),
-            BTreeSet::from(["pin".to_string(), "value".to_string()])
+            BTreeSet::from(["pin".to_string(), "value".to_string(), "token".to_string(),])
         );
     }
 }

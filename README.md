@@ -395,6 +395,14 @@ processes running as the same local user.
   the child is killed.
 - Each of stdout and stderr is capped at 64 KiB and reports `truncated: true`
   when cut. Redaction runs before the cap, so a secret cannot leak as a prefix.
+- `env` is an optional list of config-authored, secret-sourced environment
+  entries applied after `env_clear`. Each entry has `name` and `template`; the
+  template is rendered from secret fields only (`{{value}}`, `{{username}}`,
+  `{{field.NAME}}`), never from `{{param.NAME}}`. Names must be non-empty,
+  unique, and not contain `=`, a newline, a carriage return, NUL, or
+  placeholders. The rendered value becomes a real environment variable in the
+  child process and is readable through `/proc` and similar mechanisms by the
+  same user or root; Coffer only keeps it out of its own logs and results.
 
 ## API
 

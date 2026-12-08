@@ -63,3 +63,31 @@ visible to other processes running as the same local user.
 An exec action cannot combine a secret placeholder with a `{{param.NAME}}`
 placeholder, in `command` or `stdin`. Coffer refuses to load such a config,
 because an agent-chosen parameter could sit next to the secret.
+
+### Exec `env` entries
+
+`env` is an optional list of config-authored, secret-sourced environment
+entries applied after `env_clear`:
+
+```json
+{
+  "type": "exec",
+  "command": ["/usr/bin/env"],
+  "timeout": 30,
+  "env": [
+    { "name": "APP_TOKEN", "template": "{{value}}" }
+  ]
+}
+```
+
+Each entry has:
+
+- `name`: the environment variable name.
+- `template`: rendered from secret fields only (`{{value}}`, `{{username}}`,
+  `{{field.NAME}}`), never from `{{param.NAME}}`.
+
+Names must be non-empty, unique, and must not contain `=`, a newline, a
+carriage return, NUL, or placeholders. Templates must be non-empty and may not
+depend on parameters. The rendered value becomes a real environment variable
+in the child process and is readable through `/proc` and similar mechanisms by
+the same user or root; Coffer only keeps it out of its own logs and results.

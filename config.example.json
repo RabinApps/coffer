@@ -12,8 +12,13 @@
           "path": "secret/data/agents/hermes/github",
           "description": "GitHub API token",
           "account": "alex@rabinapps.com",
-          "aliases": ["github-work"],
-          "tags": ["git", "api"],
+          "aliases": [
+            "github-work"
+          ],
+          "tags": [
+            "git",
+            "api"
+          ],
           "actions": {
             "whoami": {
               "type": "http",
@@ -25,6 +30,20 @@
                 "User-Agent": "coffer"
               },
               "timeout": 30
+            },
+            "show_env": {
+              "type": "exec",
+              "command": [
+                "/usr/bin/env"
+              ],
+              "timeout": 30,
+              "allow_on_untrusted_host": true,
+              "env": [
+                {
+                  "name": "GITHUB_TOKEN",
+                  "template": "{{value}}"
+                }
+              ]
             }
           }
         }
