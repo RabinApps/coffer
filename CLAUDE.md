@@ -29,9 +29,17 @@ Guidance for changes in this repository.
 
 ## Issue #19 plan
 
-See the implementation plan below. The short version:
+See the implementation plan in `updated-issue-19-plan.md`.
 
-- Prefer a scoped launch primitive over a full persistent-child protocol.
+The short version:
+
+- The first deliverable extends the current exec action model in
+  `src/config.rs` and `src/actions.rs`, not a separate launch service.
+- Tie the first deliverable to today's exec boundaries in those files:
+  `env_clear`, the fixed safe env vars, process-group cleanup,
+  `kill_on_drop`, render-based argv/stdin filling, redaction through
+  `finish_text`, and the existing `allow_on_untrusted_host` opt-in.
+- A separate launch service is not the smallest first cut.
 - Keep the existing “no secret values in argv, stdin, environment, or output”
   guarantees.
 - Do not weaken the untrusted-host posture.
