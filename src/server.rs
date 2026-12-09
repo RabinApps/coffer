@@ -399,10 +399,22 @@ pub async fn use_secret(
 
     match outcome {
         Ok(mut result) => {
+            // Keep broker-generated metadata (process_id, pid, status) intact;
+            // redact only the remaining (child/upstream) output.
+            let preserved: Vec<(&str, serde_json::Value)> = ["process_id", "pid", "status"]
+                .iter()
+                .filter_map(|key| result.get(key).cloned().map(|value| (*key, value)))
+                .collect();
             redactor.redact_value(&mut result);
+            if let Some(object) = result.as_object_mut() {
+                for (key, value) in preserved {
+                    object.insert(key.to_string(), value);
+                }
+            }
             // The action has already run, so if this record cannot be written,
-            // the result is withheld rather than returned unaudited.
-            audit_or_fail(
+            // the result is withheld rather than returned unaudited. For a
+            // long-lived child, stop it if the audit record cannot be written.
+            let audit_outcome = audit_or_fail(
                 &config,
                 json!({
                     "event": "use",
@@ -414,7 +426,14 @@ pub async fn use_secret(
                     "status": "ok",
                 }),
             )
-            .await?;
+            .await;
+            if audit_outcome.is_err() {
+                if let Some(process_id) = result.get("process_id").and_then(|value| value.as_str())
+                {
+                    let _ = state.processes.stop(&agent_name, process_id).await;
+                }
+            }
+            audit_outcome?;
 
             Ok(Json(json!({
                 "ok": true,

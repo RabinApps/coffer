@@ -63,8 +63,8 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
 - Audit records contain names and metadata, not values.
 - URL placeholders may not change scheme, host, or port.
 - `{{param.*}}` is not allowed in headers.
-- Redirects are never followed.
-- Error text is not relayed to the agent.
+- Redirects are never followed for authenticated actions. The update client may follow redirects to trusted hosts.
+- Error text from transports is not relayed to the agent. HTTP action responses include the redacted upstream body even for error statuses, and exec results include redacted stderr.
 
 ## Current open work
 
@@ -72,7 +72,7 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
   secrets injected into its environment"
   - URL: https://github.com/RabinApps/coffer/issues/19
   - One open issue right now.
-  - See the implementation plan in `updated-issue-19-plan.md`.
+  - Implementation is in progress on branch feat/issue-19-long-lived-processes.
 
 ## Work boundaries
 

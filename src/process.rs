@@ -70,6 +70,7 @@ pub struct ProcessManager {
 struct ProcessManagerInner {
     records: Mutex<BTreeMap<String, ProcessRecord>>,
     state_file: PathBuf,
+    state_lock: Mutex<()>,
     counter: Mutex<u64>,
 }
 
@@ -79,6 +80,7 @@ impl ProcessManager {
             inner: Arc::new(ProcessManagerInner {
                 records: Mutex::new(BTreeMap::new()),
                 state_file,
+                state_lock: Mutex::new(()),
                 counter: Mutex::new(0),
             }),
         }
@@ -102,6 +104,16 @@ impl ProcessManager {
             };
             if !name.starts_with("coffer-processes") || !name.ends_with(".json") {
                 continue;
+            }
+            // Only clean up state files owned by the current user.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(metadata) = path.metadata() {
+                    if metadata.uid() != unsafe { libc::getuid() } {
+                        continue;
+                    }
+                }
             }
             // Skip state files owned by a broker that is still running, so parallel
             // brokers do not kill each other's long-lived processes.
@@ -139,33 +151,6 @@ impl ProcessManager {
             bail!("process start requires an exec action");
         };
 
-        {
-            let mut guard = self.inner.records.lock().await;
-            // Reap exited children so the count reflects live processes.
-            for record in guard
-                .values_mut()
-                .filter(|r| r.agent == agent && r.status == "running")
-            {
-                let mut child_guard = record.child.lock().await;
-                if let Some(child) = child_guard.as_mut() {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        record.status = "exited".to_string();
-                        record.exit_code = status.code();
-                    }
-                }
-            }
-            let running = guard
-                .values()
-                .filter(|r| r.agent == agent && r.status == "running")
-                .count();
-            if running >= limits.max_processes as usize {
-                bail!("per-agent process limit reached");
-            }
-        }
-
-        let child = spawn_long_lived(&action, &fields, &params, limits).await?;
-        let pid = child.id().ok_or_else(|| anyhow::anyhow!("missing pid"))?;
-
         let ActionSpec::Exec {
             max_restarts: action_max_restarts,
             restart_backoff_ms: action_restart_backoff_ms,
@@ -182,26 +167,76 @@ impl ProcessManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let child = Arc::new(Mutex::new(Some(child)));
-        let record = ProcessRecord {
-            id: id.clone(),
-            agent: agent.to_string(),
-            action,
-            fields,
-            params,
-            pid,
-            started_at_unix,
-            status: "running".to_string(),
-            exit_code: None,
-            max_restarts: action_max_restarts,
-            restart_backoff: action_restart_backoff,
-            restart_count: 0,
-            last_restart: None,
-            limits,
-            child: child.clone(),
+
+        // Reserve a per-agent slot before spawning so concurrent starts cannot
+        // exceed the limit.
+        {
+            let mut guard = self.inner.records.lock().await;
+            for record in guard
+                .values_mut()
+                .filter(|r| r.agent == agent && r.status == "running")
+            {
+                let mut child_guard = record.child.lock().await;
+                if let Some(child) = child_guard.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        record.status = "exited".to_string();
+                        record.exit_code = status.code();
+                    }
+                }
+            }
+            let in_flight = guard
+                .values()
+                .filter(|r| r.agent == agent && (r.status == "running" || r.status == "starting"))
+                .count();
+            if in_flight >= limits.max_processes as usize {
+                bail!("per-agent process limit reached");
+            }
+            let placeholder_child = Arc::new(Mutex::new(None));
+            let record = ProcessRecord {
+                id: id.clone(),
+                agent: agent.to_string(),
+                action: action.clone(),
+                fields: fields.clone(),
+                params: params.clone(),
+                pid: 0,
+                started_at_unix,
+                status: "starting".to_string(),
+                exit_code: None,
+                max_restarts: action_max_restarts,
+                restart_backoff: action_restart_backoff,
+                restart_count: 0,
+                last_restart: None,
+                limits,
+                child: placeholder_child,
+            };
+            guard.insert(id.clone(), record);
+        }
+
+        let child = match spawn_long_lived(&action, &fields, &params, limits).await {
+            Ok(child) => child,
+            Err(error) => {
+                self.inner.records.lock().await.remove(&id);
+                return Err(error);
+            }
+        };
+        let pid = match child.id() {
+            Some(pid) => pid,
+            None => {
+                self.inner.records.lock().await.remove(&id);
+                return Err(anyhow::anyhow!("missing pid"));
+            }
         };
 
-        self.inner.records.lock().await.insert(id.clone(), record);
+        let child = Arc::new(Mutex::new(Some(child)));
+
+        {
+            let mut guard = self.inner.records.lock().await;
+            if let Some(record) = guard.get_mut(&id) {
+                record.pid = pid;
+                record.status = "running".to_string();
+                record.child = child.clone();
+            }
+        }
         self.persist_pid(pid).await;
 
         if action_max_restarts > 0 {
@@ -420,25 +455,32 @@ impl ProcessManager {
     }
 
     async fn persist_pid(&self, pid: u32) {
-        let mut pids = self.read_pids().await;
+        let _guard = self.inner.state_lock.lock().await;
+        let mut pids = self.read_pids_unlocked().await;
         pids.push(PersistedProcess { pid });
-        if let Ok(text) = serde_json::to_string(&pids) {
-            let _ = tokio::fs::write(&self.inner.state_file, text).await;
-        }
+        self.write_pids_unlocked(&pids).await;
     }
 
     async fn remove_pid(&self, pid: u32) {
-        let mut pids = self.read_pids().await;
+        let _guard = self.inner.state_lock.lock().await;
+        let mut pids = self.read_pids_unlocked().await;
         pids.retain(|item| item.pid != pid);
-        if let Ok(text) = serde_json::to_string(&pids) {
-            let _ = tokio::fs::write(&self.inner.state_file, text).await;
-        }
+        self.write_pids_unlocked(&pids).await;
     }
 
-    async fn read_pids(&self) -> Vec<PersistedProcess> {
+    async fn read_pids_unlocked(&self) -> Vec<PersistedProcess> {
         match tokio::fs::read_to_string(&self.inner.state_file).await {
             Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    async fn write_pids_unlocked(&self, pids: &[PersistedProcess]) {
+        if let Ok(text) = serde_json::to_string(pids) {
+            let tmp = self.inner.state_file.with_extension("json.tmp");
+            if tokio::fs::write(&tmp, text).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, &self.inner.state_file).await;
+            }
         }
     }
 }
@@ -451,7 +493,7 @@ fn owner_pid_from_state_filename(name: &str) -> Option<u32> {
         return None;
     }
     let pid: u32 = pid_str.parse().ok()?;
-    if pid == 0 {
+    if pid == 0 || pid == 1 {
         return None;
     }
     Some(pid)
@@ -476,8 +518,17 @@ fn broker_pid_alive(pid: u32) -> bool {
         .output();
     match output {
         Ok(output) => {
+            // Treat a failed or ambiguous ps result as "alive" (conservative)
+            // so we never kill a live broker's processes.
+            if !output.status.success() {
+                return true;
+            }
             let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            !stat.is_empty() && !stat.starts_with('Z')
+            if stat.is_empty() {
+                // ps succeeded but reported no process: confirmed absent.
+                return false;
+            }
+            !stat.starts_with('Z')
         }
         Err(_) => true,
     }
@@ -604,7 +655,7 @@ async fn spawn_long_lived(
 
     let mut child = cmd.spawn().context("spawn long-lived process")?;
 
-    let wait_for = Duration::from_millis(limits.startup_timeout_ms.min(5000));
+    let wait_for = Duration::from_millis(limits.startup_timeout_ms);
     let deadline = Instant::now() + wait_for;
     loop {
         match child.try_wait() {

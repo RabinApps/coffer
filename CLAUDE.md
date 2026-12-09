@@ -29,7 +29,7 @@ Guidance for changes in this repository.
 
 ## Issue #19 plan
 
-See the implementation plan in `updated-issue-19-plan.md`.
+Implementation is in progress on branch feat/issue-19-long-lived-processes.
 
 The short version:
 
@@ -39,9 +39,17 @@ The short version:
   `env_clear`, the fixed safe env vars, process-group cleanup,
   `kill_on_drop`, render-based argv/stdin filling, redaction through
   `finish_text`, and the existing `allow_on_untrusted_host` opt-in.
+- Short-lived actions run through `run_exec` in src/actions.rs. Long-lived
+  actions run through `ProcessManager::start` in src/server.rs, launched via
+  src/process.rs (`spawn_long_lived`). The long-lived path has distinct
+  stdio (stdin is null) and `kill_on_drop(false)` behavior; account for
+  these when changing either path.
 - A separate launch service is not the smallest first cut.
-- Keep the existing “no secret values in argv, stdin, environment, or output”
-  guarantees.
+- Keep the existing “no secret values in argv, stdin, or output” guarantees.
+- Secret values may enter the child environment only through config-authored
+  `env` entries on exec actions, rendered from secret fields. Agent-chosen
+  values (parameters) may never populate those entries, and secret values
+  must not appear in argv, stdin, logs, or audit records.
 - Do not weaken the untrusted-host posture.
 - Record only names, paths, counts, and statuses in the audit log.
 - Add both positive and negative tests.
@@ -50,7 +58,8 @@ The short version:
 ## Strong constraints
 
 - Do not put secret values in:
-  - process environment
+  - process environment, except via config-authored exec `env` entries
+    rendered from secret fields
   - argv
   - stdin
   - HTTP headers sent to untrusted origins

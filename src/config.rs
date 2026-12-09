@@ -376,7 +376,7 @@ impl ActionSpec {
                 stdin,
                 timeout,
                 allow_on_untrusted_host,
-                long_lived: _,
+                long_lived,
                 max_restarts: _,
                 restart_backoff_ms: _,
                 env,
@@ -403,6 +403,34 @@ impl ActionSpec {
                 templates.extend(stdin.iter());
                 reject_secret_with_param(&templates)?;
                 validate_timeout(*timeout)?;
+                if *long_lived && stdin.is_some() {
+                    bail!("long_lived exec actions cannot use stdin");
+                }
+                // Reject when an env entry is secret-sourced while a parameter
+                // placeholder appears in command or stdin.
+                let mut env_has_secret = false;
+                for entry in env {
+                    for captures in PLACEHOLDER.captures_iter(&entry.template) {
+                        let key = &captures[1];
+                        if key == "value" || key == "username" || key.starts_with("field.") {
+                            env_has_secret = true;
+                        }
+                    }
+                }
+                let mut cmd_has_param = false;
+                for text in &templates {
+                    for captures in PLACEHOLDER.captures_iter(text) {
+                        if captures[1].starts_with("param.") {
+                            cmd_has_param = true;
+                        }
+                    }
+                }
+                if env_has_secret && cmd_has_param {
+                    bail!(
+                        "exec action combines a secret-sourced env entry with a parameter \
+                         placeholder in command or stdin"
+                    );
+                }
 
                 // Environment entries are config-authored secret-sourced values.
                 // They must not be chosen by the agent, and they must be rendered
