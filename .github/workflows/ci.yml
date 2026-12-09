@@ -34,7 +34,7 @@ jobs:
 
       - name: Install trimtest
         env:
-          TRIMTEST_VERSION: v0.1.4
+          TRIMTEST_VERSION: v0.1.6
           # SHA-256 of install.sh at TRIMTEST_VERSION. Update it together with the version.
           TRIMTEST_INSTALL_SHA256: cef270a4145805e667ca7e4adde567a27cf99169fdffc6ba0f92c6ee7190e669
         run: |
