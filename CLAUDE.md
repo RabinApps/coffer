@@ -45,11 +45,14 @@ The short version:
   stdio (stdin is null) and `kill_on_drop(false)` behavior; account for
   these when changing either path.
 - A separate launch service is not the smallest first cut.
-- Keep the existing “no secret values in argv, stdin, or output” guarantees.
-- Secret values may enter the child environment only through config-authored
-  `env` entries on exec actions, rendered from secret fields. Agent-chosen
-  values (parameters) may never populate those entries, and secret values
-  must not appear in argv, stdin, logs, or audit records.
+- Secret values may enter an exec child only through config-authored
+  templates rendered from secret fields: `env` entries, or a secret-only
+  `command`/`stdin` template. Whatever an action author writes can expose the
+  value to local processes (`ps`, `/proc`), so prefer `http` or `stdin`.
+  Agent-chosen parameters may never sit in the same argv or stdin as a secret,
+  and secret values must not appear in logs or audit records.
+- Do not present a secret-in-`argv`/`stdin` prohibition as an existing
+  guarantee: the validated templates can render one.
 - Do not weaken the untrusted-host posture.
 - Record only names, paths, counts, and statuses in the audit log.
 - Add both positive and negative tests.

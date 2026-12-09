@@ -231,10 +231,23 @@ impl ProcessManager {
 
         {
             let mut guard = self.inner.records.lock().await;
-            if let Some(record) = guard.get_mut(&id) {
-                record.pid = pid;
-                record.status = "running".to_string();
-                record.child = child.clone();
+            match guard.get_mut(&id) {
+                Some(record) if record.status == "starting" => {
+                    record.pid = pid;
+                    record.status = "running".to_string();
+                    record.child = child.clone();
+                }
+                // `stop` was called during startup: discard the new child.
+                _ => {
+                    drop(guard);
+                    let child = child.lock().await.take();
+                    if let Some(mut child) = child {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    kill_process_group(pid).await;
+                    bail!("process was stopped during startup");
+                }
             }
         }
         self.persist_pid(pid).await;
@@ -287,6 +300,12 @@ impl ProcessManager {
             .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
         if record.agent != agent {
             bail!("process not owned by this agent");
+        }
+        // A record still starting has no pid yet. Mark it stopped; `start`
+        // sees the changed status and kills the child before committing.
+        if record.status == "starting" {
+            record.status = "stopped".to_string();
+            return Ok(());
         }
         if let Some(child) = record.child.lock().await.take() {
             let mut child = child;
@@ -476,10 +495,28 @@ impl ProcessManager {
     }
 
     async fn write_pids_unlocked(&self, pids: &[PersistedProcess]) {
+        use tokio::io::AsyncWriteExt;
         if let Ok(text) = serde_json::to_string(pids) {
-            let tmp = self.inner.state_file.with_extension("json.tmp");
-            if tokio::fs::write(&tmp, text).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, &self.inner.state_file).await;
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let tmp = self
+                .inner
+                .state_file
+                .with_extension(format!("json.{unique}.tmp"));
+            let opened = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .await;
+            if let Ok(mut file) = opened {
+                if file.write_all(text.as_bytes()).await.is_ok() {
+                    drop(file);
+                    let _ = tokio::fs::rename(&tmp, &self.inner.state_file).await;
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
             }
         }
     }
@@ -553,6 +590,10 @@ fn broker_pid_alive(pid: u32) -> bool {
 }
 
 async fn kill_process_group(pid: u32) {
+    // Never signal pid 0: `kill -9 -0` targets the caller's process group.
+    if pid == 0 {
+        return;
+    }
     #[cfg(unix)]
     {
         let _ = tokio::process::Command::new("kill")
