@@ -141,7 +141,7 @@ fn default_cpu_seconds() -> u64 {
 }
 
 fn default_memory_bytes() -> u64 {
-    256 * 1024 * 1024
+    512 * 1024 * 1024
 }
 
 fn default_startup_timeout_ms() -> u64 {

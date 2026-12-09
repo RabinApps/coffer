@@ -118,7 +118,7 @@ fn write_config(dir: &std::path::Path, mock: SocketAddr, broker_port: u16) -> st
                 "process_limits": {
                     "max_processes": 1,
                     "cpu_seconds": 60,
-                    "memory_bytes": 268435456,
+                    "memory_bytes": 536870912,
                     "startup_timeout_ms": 250
                 },
                 "secrets": {
