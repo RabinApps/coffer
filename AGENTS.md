@@ -46,7 +46,15 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
   `cargo clippy --all-targets -- -D warnings`.
 - When you change code, also check whether docs, configuration examples,
   changelog, or tests need to change.
-- Keep secrets out of logs, args, config files, and test output.
+- Keep secrets out of logs, config files, and test output.
+- A secret may reach an `exec` child only through a config-authored template
+  rendered from secret fields: an `env` entry, a secret-only `stdin`
+  template, or a secret-only `command` template. Prefer `env` or `stdin`.
+  A secret in argv is visible to other local processes through `ps` and
+  `/proc` for as long as the child runs, so it is the last choice.
+- An agent-chosen `{{param.*}}` value may never sit in the same argv or stdin
+  as a secret placeholder, or next to a secret-sourced `env` entry. Config
+  loading refuses that combination.
 - Do not introduce new ways for a secret value to leave the broker.
 - Prefer small, reviewable commits. Do not bundle unrelated refactors with a
   feature or fix.

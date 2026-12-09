@@ -26,9 +26,14 @@ async fn renew() -> axum::Json<Value> {
 }
 
 async fn start_mock_openbao() -> SocketAddr {
+    // `proc` is a secret field value that also matches the prefix of every
+    // broker-generated process ID. Broker fields must never pass through the
+    // redactor, or this value would rewrite the ID and break the lifecycle
+    // endpoints for the caller.
     let secret: std::collections::BTreeMap<String, Value> = json!({
         "value": "super-secret-value",
         "username": "alice",
+        "id": "proc",
     })
     .as_object()
     .unwrap()
@@ -189,6 +194,10 @@ async fn process_supervisor_endpoints() {
     assert_eq!(status, reqwest::StatusCode::OK);
     let process_id = body["result"]["process_id"].as_str().unwrap().to_string();
     assert!(body["result"]["pid"].as_u64().unwrap() > 0);
+    // The ID is broker metadata: it keeps its documented shape even though a
+    // secret field value matches its prefix.
+    assert!(process_id.starts_with("proc-"), "{process_id}");
+    assert!(!process_id.contains("[REDACTED]"), "{process_id}");
 
     // Status and readiness work for the owner.
     let status_response = client

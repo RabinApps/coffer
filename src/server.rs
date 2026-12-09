@@ -353,6 +353,11 @@ pub async fn use_secret(
     }
     let redactor = Redactor::from_fields(&fields);
 
+    // Each outcome carries whether the value is child or upstream text. Only
+    // that text goes through the redactor. Broker-generated fields (the
+    // process ID, PID, and status) are built by Coffer itself and are never
+    // passed to `redact_value`, so a secret value can never damage an
+    // identifier the caller needs to reach the process.
     let outcome = if let ActionSpec::Exec {
         long_lived: true, ..
     } = action
@@ -370,11 +375,14 @@ pub async fn use_secret(
             )
             .await
         {
-            Ok(info) => Ok(serde_json::json!({
-                "process_id": info.id,
-                "pid": info.pid,
-                "status": info.status,
-            })),
+            Ok(info) => Ok((
+                json!({
+                    "process_id": info.id,
+                    "pid": info.pid,
+                    "status": info.status,
+                }),
+                false,
+            )),
             Err(error) => {
                 tracing::warn!(%error, "long-lived process start failed");
                 Err(crate::actions::ActionFailure {
@@ -384,7 +392,7 @@ pub async fn use_secret(
             }
         }
     } else {
-        match action {
+        let run = match action {
             ActionSpec::Http { .. } => {
                 run_http(
                     &state.action_client,
@@ -396,22 +404,14 @@ pub async fn use_secret(
                 .await
             }
             ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
-        }
+        };
+        run.map(|value| (value, true))
     };
 
     match outcome {
-        Ok(mut result) => {
-            // Keep broker-generated metadata (process_id, pid, status) intact;
-            // redact only the remaining (child/upstream) output.
-            let preserved: Vec<(&str, serde_json::Value)> = ["process_id", "pid", "status"]
-                .iter()
-                .filter_map(|key| result.get(key).cloned().map(|value| (*key, value)))
-                .collect();
-            redactor.redact_value(&mut result);
-            if let Some(object) = result.as_object_mut() {
-                for (key, value) in preserved {
-                    object.insert(key.to_string(), value);
-                }
+        Ok((mut result, redact)) => {
+            if redact {
+                redactor.redact_value(&mut result);
             }
             // The action has already run, so if this record cannot be written,
             // the result is withheld rather than returned unaudited. For a

@@ -982,6 +982,60 @@ mod tests {
     }
 
     #[test]
+    fn rejects_secret_env_with_param_in_argv() {
+        // A parameter can never render next to a secret-sourced env entry: the
+        // two channels would meet in the same child process.
+        let mut action = exec(&["/bin/sh", "-c", "{{param.x}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        let error = format!("{:#}", with_action(action).validate().unwrap_err());
+        assert!(error.contains("secret-sourced env entry"), "{error}");
+    }
+
+    #[test]
+    fn rejects_secret_env_with_param_in_stdin() {
+        let mut action = exec(&["/bin/cat"], 30.0);
+        if let ActionSpec::Exec { stdin, env, .. } = &mut action {
+            *stdin = Some("{{param.x}}".to_string());
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{field.token}}".to_string(),
+            }];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn accepts_secret_env_with_secret_only_argv() {
+        // Args that read only the secret are fine: no agent-chosen text is
+        // involved, so no parameter can be steered next to the secret.
+        let mut action = exec(&["/bin/echo", "{{value}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        with_action(action).validate().unwrap();
+    }
+
+    #[test]
+    fn accepts_param_argv_with_non_secret_env() {
+        let mut action = exec(&["/bin/echo", "{{param.x}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_MODE".to_string(),
+                template: "literal".to_string(),
+            }];
+        }
+        with_action(action).validate().unwrap();
+    }
+
+    #[test]
     fn rejects_duplicate_exec_env_entry_names() {
         let mut action = exec(&["/bin/echo", "hi"], 30.0);
         if let ActionSpec::Exec { env, .. } = &mut action {

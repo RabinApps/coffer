@@ -52,9 +52,12 @@ The short version:
   - a secret-only `command` template (visible to local processes via `ps`
     and `/proc`; prefer `stdin` or `http`).
   Agent-chosen parameters may never sit in the same argv or stdin as a secret,
-  and secret values must not appear in logs or audit records. Do not present a
-  secret-in-`argv`/`stdin` prohibition as an existing guarantee: the validated
-  templates can render one.
+  and secret values must not appear in logs or audit records. This rule is
+  enforced: an exec action is refused if a secret placeholder and a
+  `{{param.*}}` placeholder share its argv or stdin, and it is also refused if
+  a secret-sourced `env` entry is paired with a `{{param.*}}` placeholder in
+  argv or stdin. The same rules are stated in `AGENTS.md`; keep the two files
+  in agreement.
 - Do not weaken the untrusted-host posture.
 - Record only names, paths, counts, and statuses in the audit log.
 - Add both positive and negative tests.

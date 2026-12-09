@@ -129,22 +129,32 @@ impl ProcessManager {
             if !name.starts_with("coffer-processes") || !name.ends_with(".json") {
                 continue;
             }
-            // Only clean up state files owned by the current user.
+            // Only clean up a plain file this user wrote. A symlink, a
+            // directory, or a file we cannot stat is not ours to act on, so it
+            // is skipped rather than trusted.
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if let Ok(metadata) = path.metadata() {
-                    if metadata.uid() != unsafe { libc::getuid() } {
-                        continue;
-                    }
-                }
-            }
-            // Skip state files owned by a broker that is still running, so parallel
-            // brokers do not kill each other's long-lived processes.
-            if let Some(owner_pid) = owner_pid_from_state_filename(name) {
-                if broker_pid_alive(owner_pid) {
+                if metadata.uid() != unsafe { libc::getuid() } {
                     continue;
                 }
+            }
+            // A file that does not name its owner in the expected form cannot
+            // be attributed to a broker run, so cleanup leaves it alone.
+            let Some(owner_pid) = owner_pid_from_state_filename(name) else {
+                continue;
+            };
+            // Skip state files owned by a broker that is still running, so parallel
+            // brokers do not kill each other's long-lived processes.
+            if broker_pid_alive(owner_pid) {
+                continue;
             }
             let text = match tokio::fs::read_to_string(&path).await {
                 Ok(text) => text,
@@ -660,11 +670,13 @@ impl ProcessManager {
                 .inner
                 .state_file
                 .with_extension(format!("json.{unique}.tmp"));
-            let opened = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .await;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // The file lists child process groups. Keep it readable only by
+            // the broker's user, so another local user cannot learn the PIDs.
+            #[cfg(unix)]
+            options.mode(0o600);
+            let opened = options.open(&tmp).await;
             if let Ok(mut file) = opened {
                 let written = match file.write_all(text.as_bytes()).await {
                     Ok(()) => file.flush().await.is_ok(),
@@ -877,4 +889,190 @@ async fn spawn_long_lived(
     }
 
     Ok(child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_filename_owner_is_parsed_or_refused() {
+        assert_eq!(
+            owner_pid_from_state_filename("coffer-processes-4242.json"),
+            Some(4242)
+        );
+        // An unusable or absent owner is refused, so cleanup skips the file
+        // instead of guessing whose process groups it lists.
+        assert_eq!(owner_pid_from_state_filename("coffer-processes.json"), None);
+        assert_eq!(
+            owner_pid_from_state_filename("coffer-processes-.json"),
+            None
+        );
+        assert_eq!(
+            owner_pid_from_state_filename("coffer-processes-0.json"),
+            None
+        );
+        assert_eq!(
+            owner_pid_from_state_filename("coffer-processes-1.json"),
+            None
+        );
+        assert_eq!(owner_pid_from_state_filename("other-4242.json"), None);
+        assert_eq!(
+            owner_pid_from_state_filename("coffer-processes-4242.json.tmp"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cleanup_orphans_rejects_symlinks_and_dirs() {
+        use crate::process::ProcessManager;
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("unused-state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        // A symlink named like a state file is not a plain file and must be
+        // skipped. Note: the symlink may be broken (target does not exist),
+        // so we check via symlink_metadata rather than .exists().
+        let symlink_path = tmp.path().join("coffer-processes-1111.json");
+        symlink(tmp.path().join("does-not-matter"), &symlink_path).unwrap();
+        let symlink_meta = std::fs::symlink_metadata(&symlink_path).unwrap();
+        assert!(symlink_meta.file_type().is_symlink());
+
+        // A directory named like a state file is skipped too.
+        let dir = tmp.path().join("coffer-processes-2222.json");
+        std::fs::create_dir(&dir).unwrap();
+
+        let result = manager.cleanup_orphans().await;
+        assert!(result.is_ok());
+        // The symlink should still exist (as a symlink).
+        let after_meta = std::fs::symlink_metadata(&symlink_path).unwrap();
+        assert!(
+            after_meta.file_type().is_symlink(),
+            "symlink should have been skipped by cleanup"
+        );
+        assert!(dir.is_dir(), "directory should have been skipped");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cleanup_orphans_skips_unreadable_files() {
+        use crate::process::ProcessManager;
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("unused-state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        // A file we cannot stat is skipped rather than surfaced as an error.
+        let unreadable = tmp.path().join("coffer-processes-5678.json");
+        std::fs::write(&unreadable, "[]").unwrap();
+        let _ = std::fs::set_permissions(&unreadable, Permissions::from_mode(0o000));
+
+        let result = manager.cleanup_orphans().await;
+        // No error: unreadable files are skipped rather than surfaced.
+        assert!(result.is_ok());
+        assert!(
+            unreadable.exists(),
+            "unreadable file should have been skipped"
+        );
+
+        // Restore perms so TempDir cleanup can remove the unreadable file.
+        let _ = std::fs::set_permissions(&unreadable, Permissions::from_mode(0o600));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cleanup_orphans_skips_alive_broker_pid() {
+        use crate::process::ProcessManager;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("unused-state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        // A file whose owner pid is the current process is skipped, because
+        // that broker is still alive.
+        let alive = tmp
+            .path()
+            .join(format!("coffer-processes-{}.json", std::process::id()));
+        std::fs::write(&alive, "[]").unwrap();
+
+        let result = manager.cleanup_orphans().await;
+        assert!(result.is_ok());
+        assert!(
+            alive.exists(),
+            "alive broker's state file should have been skipped"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cleanup_orphans_kills_owned_stale_pid() {
+        use crate::process::ProcessManager;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("unused-state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        // A stale file owned by us naming a dead pid: cleanup should kill the
+        // listed process groups and remove the file. Use pids that are not the
+        // current process so `broker_pid_alive` returns false.
+        let stale = tmp.path().join("coffer-processes-9999.json");
+        std::fs::write(&stale, "[]").unwrap();
+
+        let result = manager.cleanup_orphans().await;
+        assert!(result.is_ok());
+        // The stale file should be gone.
+        assert!(!stale.exists(), "stale orphan state file was not removed");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn write_pids_unlocked_uses_0o600_mode() {
+        use crate::process::ProcessManager;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        // Persist one pid via the public API. `start` calls `persist_pid` after
+        // spawning, but we avoid spawning a real child here. Instead, persist
+        // directly through the inner helper that is the code under test.
+        manager.persist_pid(4242).await;
+
+        let meta = std::fs::metadata(&state).unwrap();
+        let mode = meta.permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o600,
+            "state file should be owner-readable/writable only (0o600), got {:o}",
+            mode
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_and_remove_pid_round_trip() {
+        use crate::process::ProcessManager;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state.json");
+        let manager = ProcessManager::new(state.clone());
+
+        manager.persist_pid(1111).await;
+        manager.persist_pid(2222).await;
+        manager.remove_pid(1111).await;
+
+        let pids = manager.read_pids_unlocked().await;
+        let ids: Vec<u32> = pids.into_iter().map(|p| p.pid).collect();
+        assert_eq!(ids, vec![2222]);
+    }
 }
