@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, Command};
@@ -28,6 +29,8 @@ struct PersistedProcess {
 struct ProcessRecord {
     id: String,
     agent: String,
+    secret_name: String,
+    action_name: String,
     action: ActionSpec,
     fields: BTreeMap<String, Value>,
     params: BTreeMap<String, serde_json::Value>,
@@ -39,14 +42,27 @@ struct ProcessRecord {
     restart_backoff: Duration,
     restart_count: u32,
     last_restart: Option<Instant>,
+    /// Bumped by every stop. A restart captures it before it spawns and only
+    /// commits the replacement when it is unchanged, so a stop that arrives
+    /// during the spawn wins.
+    stop_generation: u64,
     limits: ProcessLimits,
     child: Arc<Mutex<Option<Child>>>,
 }
 
 #[derive(Debug)]
 pub enum RestartError {
-    BackoffNotElapsed { remaining_ms: u64 },
+    BackoffNotElapsed {
+        remaining_ms: u64,
+    },
     RestartLimitReached,
+    ProcessLimitReached,
+    /// Another start or restart holds this record.
+    Busy,
+    /// An automatic restart found the process no longer `exited`.
+    NotExited,
+    /// A stop invalidated the restart before it could commit.
+    Stopped,
     NotFound,
 }
 
@@ -55,6 +71,10 @@ impl std::fmt::Display for RestartError {
         match self {
             Self::BackoffNotElapsed { .. } => write!(f, "restart backoff not elapsed"),
             Self::RestartLimitReached => write!(f, "restart limit reached"),
+            Self::ProcessLimitReached => write!(f, "per-agent process limit reached"),
+            Self::Busy => write!(f, "process is busy"),
+            Self::NotExited => write!(f, "process is not exited"),
+            Self::Stopped => write!(f, "process was stopped"),
             Self::NotFound => write!(f, "unknown process"),
         }
     }
@@ -72,6 +92,9 @@ struct ProcessManagerInner {
     state_file: PathBuf,
     state_lock: Mutex<()>,
     counter: Mutex<u64>,
+    /// Starts that have spawned a child but not committed or discarded it.
+    /// Shutdown waits for this to reach zero so no child is left unrecorded.
+    in_flight: AtomicUsize,
 }
 
 impl ProcessManager {
@@ -82,6 +105,7 @@ impl ProcessManager {
                 state_file,
                 state_lock: Mutex::new(()),
                 counter: Mutex::new(0),
+                in_flight: AtomicUsize::new(0),
             }),
         }
     }
@@ -139,6 +163,7 @@ impl ProcessManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         agent: &str,
@@ -146,6 +171,36 @@ impl ProcessManager {
         fields: BTreeMap<String, Value>,
         params: BTreeMap<String, serde_json::Value>,
         limits: ProcessLimits,
+        secret_name: &str,
+        action_name: &str,
+    ) -> Result<ProcessInfo> {
+        // Count in-flight starts so shutdown can wait for their children.
+        self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .start_inner(
+                agent,
+                action,
+                fields,
+                params,
+                limits,
+                secret_name,
+                action_name,
+            )
+            .await;
+        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(
+        &self,
+        agent: &str,
+        action: ActionSpec,
+        fields: BTreeMap<String, Value>,
+        params: BTreeMap<String, serde_json::Value>,
+        limits: ProcessLimits,
+        secret_name: &str,
+        action_name: &str,
     ) -> Result<ProcessInfo> {
         let ActionSpec::Exec { .. } = &action else {
             bail!("process start requires an exec action");
@@ -195,6 +250,8 @@ impl ProcessManager {
             let record = ProcessRecord {
                 id: id.clone(),
                 agent: agent.to_string(),
+                secret_name: secret_name.to_string(),
+                action_name: action_name.to_string(),
                 action: action.clone(),
                 fields: fields.clone(),
                 params: params.clone(),
@@ -206,6 +263,7 @@ impl ProcessManager {
                 restart_backoff: action_restart_backoff,
                 restart_count: 0,
                 last_restart: None,
+                stop_generation: 0,
                 limits,
                 child: placeholder_child,
             };
@@ -272,12 +330,22 @@ impl ProcessManager {
                             .await
                             .unwrap_or(action_restart_backoff);
                         tokio::time::sleep(backoff).await;
-                        if manager.restart(&monitor_agent, &monitor_id).await.is_err() {
-                            let mut guard = manager.inner.records.lock().await;
-                            if let Some(record) = guard.get_mut(&monitor_id) {
-                                record.status = "failed".to_string();
+                        match manager.auto_restart(&monitor_agent, &monitor_id).await {
+                            Ok(_) => {}
+                            Err(error) => {
+                                // A manual restart or a stop can win during the
+                                // backoff sleep. Re-check those instead of
+                                // marking a live or stopped process failed.
+                                let retry = matches!(
+                                    error.downcast_ref::<RestartError>(),
+                                    Some(RestartError::Busy)
+                                        | Some(RestartError::NotExited)
+                                        | Some(RestartError::BackoffNotElapsed { .. })
+                                );
+                                if !retry {
+                                    break;
+                                }
                             }
-                            break;
                         }
                     }
                 }
@@ -301,105 +369,173 @@ impl ProcessManager {
         if record.agent != agent {
             bail!("process not owned by this agent");
         }
-        // A record still starting has no pid yet. Mark it stopped; `start`
-        // sees the changed status and kills the child before committing.
+        // Invalidate any restart that is in flight, so it cannot commit a
+        // replacement after this stop reports success.
+        record.stop_generation = record.stop_generation.wrapping_add(1);
+        // A record still starting has no committed pid yet. Mark it stopped;
+        // `start` sees the changed status and kills the child before it
+        // commits.
         if record.status == "starting" {
             record.status = "stopped".to_string();
             return Ok(());
         }
+        let pid = record.pid;
         if let Some(child) = record.child.lock().await.take() {
             let mut child = child;
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        kill_process_group(record.pid).await;
+        kill_process_group(pid).await;
         record.status = "stopped".to_string();
-        let pid = record.pid;
         drop(guard);
         self.remove_pid(pid).await;
         Ok(())
     }
 
+    /// Manual restart from the API. Allowed for a running, exited, stopped, or
+    /// failed process.
     pub async fn restart(&self, agent: &str, id: &str) -> Result<ProcessInfo> {
-        let (
-            old_pid,
-            action,
-            fields,
-            params,
-            max_restarts,
-            restart_backoff,
-            restart_count,
-            last_restart,
-            record_limits,
-        ) = {
-            let guard = self.inner.records.lock().await;
+        self.restart_inner(agent, id, false).await
+    }
+
+    /// Automatic restart from the supervisor. Only restarts a process that is
+    /// still observed as `exited`, so a stop or a manual restart that wins the
+    /// race is not overridden.
+    async fn auto_restart(&self, agent: &str, id: &str) -> Result<ProcessInfo> {
+        self.restart_inner(agent, id, true).await
+    }
+
+    async fn restart_inner(&self, agent: &str, id: &str, automatic: bool) -> Result<ProcessInfo> {
+        // Count in-flight restarts too, so shutdown waits for a replacement
+        // that is still in its startup window.
+        self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        let result = self.restart_body(agent, id, automatic).await;
+        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn restart_body(&self, agent: &str, id: &str, automatic: bool) -> Result<ProcessInfo> {
+        let mut guard = self.inner.records.lock().await;
+        {
             let record = guard.get(id).ok_or(RestartError::NotFound)?;
             if record.agent != agent {
                 return Err(RestartError::NotFound.into());
             }
+            match record.status.as_str() {
+                "starting" | "restarting" => return Err(RestartError::Busy.into()),
+                "exited" => {}
+                "stopped" if automatic => return Err(RestartError::Stopped.into()),
+                "running" | "stopped" | "failed" if !automatic => {}
+                _ => return Err(RestartError::NotExited.into()),
+            }
+            if record.restart_count >= record.max_restarts {
+                return Err(RestartError::RestartLimitReached.into());
+            }
+            // A stopped, exited, or failed record does not occupy a slot, so a
+            // restart that brings it back must respect the per-agent limit.
+            if record.status != "running" {
+                let others = guard
+                    .values()
+                    .filter(|other| {
+                        other.id != id
+                            && other.agent == agent
+                            && (other.status == "running" || other.status == "starting")
+                    })
+                    .count();
+                if others >= record.limits.max_processes as usize {
+                    return Err(RestartError::ProcessLimitReached.into());
+                }
+            }
+            // Exponential backoff: each restart waits twice as long as the
+            // last, capped at 30 seconds.
+            let effective_backoff = record
+                .restart_backoff
+                .saturating_mul(1u32 << record.restart_count.min(5))
+                .min(Duration::from_secs(30));
+            if let Some(last) = record.last_restart {
+                let elapsed = last.elapsed();
+                if elapsed < effective_backoff {
+                    let remaining = effective_backoff - elapsed;
+                    return Err(RestartError::BackoffNotElapsed {
+                        remaining_ms: remaining.as_millis() as u64,
+                    }
+                    .into());
+                }
+            }
+        }
+        // Reserve the restart before spawning: the status and counters reject
+        // a second concurrent restart, and the generation detects a stop that
+        // arrives during the spawn.
+        let (old_pid, old_child, action, fields, params, record_limits, generation) = {
+            let record = guard.get_mut(id).ok_or(RestartError::NotFound)?;
+            let generation = record.stop_generation;
+            record.status = "restarting".to_string();
+            record.restart_count += 1;
+            record.last_restart = Some(Instant::now());
             (
                 record.pid,
+                record.child.clone(),
                 record.action.clone(),
                 record.fields.clone(),
                 record.params.clone(),
-                record.max_restarts,
-                record.restart_backoff,
-                record.restart_count,
-                record.last_restart,
                 record.limits,
+                generation,
             )
         };
+        drop(guard);
 
-        if restart_count >= max_restarts {
-            return Err(RestartError::RestartLimitReached.into());
+        // Stop the old child before the replacement starts.
+        if let Some(mut child) = old_child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
-        // Exponential backoff: each restart waits twice as long as the last,
-        // capped at 30 seconds.
-        let effective_backoff = restart_backoff
-            .saturating_mul(1u32 << restart_count.min(5))
-            .min(Duration::from_secs(30));
-        if let Some(last) = last_restart {
-            let elapsed = last.elapsed();
-            if elapsed < effective_backoff {
-                let remaining = effective_backoff - elapsed;
-                return Err(RestartError::BackoffNotElapsed {
-                    remaining_ms: remaining.as_millis() as u64,
-                }
-                .into());
-            }
-        }
-
-        // Stop the old child first.
         kill_process_group(old_pid).await;
         self.remove_pid(old_pid).await;
-        {
-            let mut guard = self.inner.records.lock().await;
-            if let Some(record) = guard.get_mut(id) {
-                if let Some(child) = record.child.lock().await.take() {
-                    let mut child = child;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                }
-                record.status = "restarting".to_string();
-            }
-        }
 
-        let child = spawn_long_lived(&action, &fields, &params, record_limits).await?;
+        let child = match spawn_long_lived(&action, &fields, &params, record_limits).await {
+            Ok(child) => child,
+            Err(error) => {
+                let mut guard = self.inner.records.lock().await;
+                if let Some(record) = guard.get_mut(id) {
+                    if record.stop_generation == generation && record.status == "restarting" {
+                        record.status = "failed".to_string();
+                    }
+                }
+                return Err(error);
+            }
+        };
         let new_pid = child.id().ok_or_else(|| anyhow::anyhow!("missing pid"))?;
         let started_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let child = Arc::new(Mutex::new(Some(child)));
 
-        let mut guard = self.inner.records.lock().await;
-        let record = guard.get_mut(id).ok_or(RestartError::NotFound)?;
-        record.pid = new_pid;
-        record.status = "running".to_string();
-        record.exit_code = None;
-        record.started_at_unix = started_at_unix;
-        record.restart_count += 1;
-        record.last_restart = Some(Instant::now());
-        record.child = Arc::new(Mutex::new(Some(child)));
+        let accepted = {
+            let mut guard = self.inner.records.lock().await;
+            match guard.get_mut(id) {
+                Some(record)
+                    if record.stop_generation == generation && record.status == "restarting" =>
+                {
+                    record.pid = new_pid;
+                    record.status = "running".to_string();
+                    record.exit_code = None;
+                    record.started_at_unix = started_at_unix;
+                    record.child = child.clone();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !accepted {
+            // A stop won the race: discard the replacement.
+            if let Some(mut child) = child.lock().await.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            kill_process_group(new_pid).await;
+            return Err(RestartError::Stopped.into());
+        }
         self.persist_pid(new_pid).await;
 
         Ok(ProcessInfo {
@@ -454,6 +590,12 @@ impl ProcessManager {
     }
 
     pub async fn stop_all(&self) -> Result<()> {
+        // Wait for starts that are still in their startup window, so their
+        // children are committed or killed before we take the snapshot.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.inner.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
         let ids: Vec<(String, String)> = {
             let guard = self.inner.records.lock().await;
             guard
@@ -465,6 +607,19 @@ impl ProcessManager {
             let _ = self.stop(&agent, &id).await;
         }
         Ok(())
+    }
+
+    /// The secret and action names a process was started from. The API uses
+    /// them to re-check the current policy before a restart.
+    pub async fn action_identity(&self, agent: &str, id: &str) -> Result<(String, String)> {
+        let guard = self.inner.records.lock().await;
+        let record = guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        Ok((record.secret_name.clone(), record.action_name.clone()))
     }
 
     async fn next_id(&self) -> String {

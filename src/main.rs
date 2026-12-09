@@ -127,32 +127,14 @@ async fn main() -> Result<()> {
         Duration::from_secs(12 * 60 * 60),
     ));
 
-    let state_for_shutdown = state.clone();
-    #[cfg(unix)]
-    let terminate_future = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate_future = std::future::pending::<()>();
-    tokio::select! {
-        result = server::serve(addr, state) => result,
-        _ = tokio::signal::ctrl_c() => {
-            if let Err(error) = state_for_shutdown.processes.stop_all().await {
-                tracing::warn!(%error, "process shutdown failed");
-            }
-            Ok(())
-        }
-        _ = terminate_future => {
-            if let Err(error) = state_for_shutdown.processes.stop_all().await {
-                tracing::warn!(%error, "process shutdown failed");
-            }
-            Ok(())
-        }
+    // Let Axum stop accepting requests and drain in-flight responses first,
+    // then stop the supervised children. This keeps the shutdown order
+    // without a separate signal race in `main`.
+    let result = server::serve(addr, state.clone()).await;
+    if let Err(error) = state.processes.stop_all().await {
+        tracing::warn!(%error, "process shutdown failed");
     }
+    result
 }
 
 /// Chooses where the OpenBao token comes from. A token file is only honoured

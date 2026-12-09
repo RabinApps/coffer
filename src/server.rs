@@ -365,6 +365,8 @@ pub async fn use_secret(
                 fields.clone(),
                 request.params.clone(),
                 agent.process_limits,
+                &request.secret,
+                &request.action,
             )
             .await
         {
@@ -532,7 +534,7 @@ pub async fn process_restart(
     peer: PeerAddr,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.get().map_err(|_| ApiError::internal())?;
-    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+    let Some((agent_name, agent)) = authenticate(&config, &headers) else {
         return Err(refuse_unauthenticated(
             &config,
             "/v1/processes/{id}/restart",
@@ -541,9 +543,89 @@ pub async fn process_restart(
         )
         .await);
     };
+    let (secret_name, action_name) = state
+        .processes
+        .action_identity(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    // Re-check the current policy: a removed action must not relaunch, even
+    // if the agent's token is still valid.
+    let permitted = agent
+        .secrets
+        .get(&secret_name)
+        .and_then(|spec| spec.actions.get(&action_name))
+        .is_some();
+    if !permitted {
+        audit_or_fail(
+            &config,
+            json!({
+                "event": "denied",
+                "agent": agent_name,
+                "secret": audit_field(&secret_name),
+                "action": audit_field(&action_name),
+                "reason": "unknown_action",
+                "status": "denied",
+                "route": "restart",
+            }),
+        )
+        .await?;
+        return Err(ApiError::forbidden("action not allowed"));
+    }
+    // Record a value-free attempt before the saved secret fields are reused.
+    audit_or_fail(
+        &config,
+        json!({
+            "event": "attempt",
+            "agent": agent_name,
+            "secret": audit_field(&secret_name),
+            "action": audit_field(&action_name),
+            "param_keys": Vec::<String>::new(),
+            "status": "started",
+            "route": "restart",
+        }),
+    )
+    .await?;
+    let started = Instant::now();
     match state.processes.restart(&agent_name, &id).await {
-        Ok(info) => Ok(Json(serde_json::json!({ "ok": true, "process": info }))),
+        Ok(info) => {
+            let outcome = audit_or_fail(
+                &config,
+                json!({
+                    "event": "restart",
+                    "agent": agent_name,
+                    "secret": audit_field(&secret_name),
+                    "action": audit_field(&action_name),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "status": "ok",
+                    "route": "restart",
+                }),
+            )
+            .await;
+            if outcome.is_err() {
+                // Do not leave a replacement running without an outcome record.
+                let _ = state.processes.stop(&agent_name, &id).await;
+                outcome?;
+            }
+            Ok(Json(serde_json::json!({ "ok": true, "process": info })))
+        }
         Err(error) => {
+            let reason = error
+                .downcast_ref::<RestartError>()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "restart_failed".to_string());
+            let _ = audit_or_fail(
+                &config,
+                json!({
+                    "event": "error",
+                    "agent": agent_name,
+                    "secret": audit_field(&secret_name),
+                    "action": audit_field(&action_name),
+                    "reason": reason,
+                    "status": "error",
+                    "route": "restart",
+                }),
+            )
+            .await;
             if let Some(restart_error) = error.downcast_ref::<RestartError>() {
                 match restart_error {
                     RestartError::BackoffNotElapsed { remaining_ms } => {
@@ -551,6 +633,10 @@ pub async fn process_restart(
                         Err(ApiError::restart_backoff(seconds.max(1)))
                     }
                     RestartError::RestartLimitReached => Err(ApiError::restart_limit_reached()),
+                    RestartError::ProcessLimitReached => Err(ApiError::process_limit_reached()),
+                    RestartError::Busy | RestartError::NotExited | RestartError::Stopped => {
+                        Err(ApiError::process_conflict())
+                    }
                     RestartError::NotFound => Err(ApiError::not_found()),
                 }
             } else {
@@ -627,15 +713,24 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "cannot install Ctrl-C handler; shutdown waits for SIGTERM");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                // Do not complete on a registration error: that would shut the
+                // broker down at startup.
+                tracing::error!(%error, "cannot install SIGTERM handler; shutdown waits for Ctrl-C");
+                std::future::pending::<()>().await;
+            }
         }
     };
 

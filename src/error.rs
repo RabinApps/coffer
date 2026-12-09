@@ -90,6 +90,26 @@ impl ApiError {
         }
     }
 
+    /// A restart would exceed the agent's `max_processes` limit.
+    pub fn process_limit_reached() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "process_limit_reached",
+            detail: Some("per-agent process limit reached".to_string()),
+            retry_after: None,
+        }
+    }
+
+    /// A process is starting or restarting, or a restart was stopped.
+    pub fn process_conflict() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "process_conflict",
+            detail: Some("process is not ready to restart".to_string()),
+            retry_after: None,
+        }
+    }
+
     pub fn upstream() -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
