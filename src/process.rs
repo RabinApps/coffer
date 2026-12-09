@@ -542,7 +542,7 @@ fn owner_pid_from_state_filename(name: &str) -> Option<u32> {
 
 #[cfg(unix)]
 fn broker_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid <= 1 {
         return false;
     }
     // kill(pid, 0) succeeds (or EPERM) only if the process exists.
@@ -552,27 +552,23 @@ fn broker_pid_alive(pid: u32) -> bool {
         if err.raw_os_error() != Some(libc::EPERM) {
             return false;
         }
+        // EPERM means the process exists but we cannot signal it: treat alive.
+        return true;
     }
-    // Exclude zombies: a dead broker that has not been reaped yet.
-    let output = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output();
-    match output {
-        Ok(output) => {
-            // Treat a failed or ambiguous ps result as "alive" (conservative)
-            // so we never kill a live broker's processes.
-            if !output.status.success() {
-                return true;
+    // Exclude zombies: a dead broker that has not been reaped yet. Reading
+    // /proc avoids spawning a `ps` process for every state file.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // Field 3 (after the comm field) is the state character.
+            if let Some(rest) = stat.rsplit(')').next() {
+                if rest.trim_start().starts_with('Z') {
+                    return false;
+                }
             }
-            let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if stat.is_empty() {
-                // ps succeeded but reported no process: confirmed absent.
-                return false;
-            }
-            !stat.starts_with('Z')
         }
-        Err(_) => true,
     }
+    true
 }
 
 #[cfg(not(unix))]
@@ -594,17 +590,21 @@ fn broker_pid_alive(pid: u32) -> bool {
 }
 
 async fn kill_process_group(pid: u32) {
-    // Never signal pid 0: `kill -9 -0` targets the caller's process group.
-    if pid == 0 {
+    // Never signal pid 0 or 1: `kill -9 -0` targets the caller's process group.
+    if pid <= 1 {
         return;
     }
     #[cfg(unix)]
     {
-        let _ = tokio::process::Command::new("kill")
-            .arg("-9")
-            .arg(format!("-{}", pid))
-            .status()
-            .await;
+        // Only signal a group this pid leads. A reused pid that is not a group
+        // leader is skipped, so we never signal the broker's or runner's group.
+        let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+        if pgid != pid as libc::pid_t {
+            return;
+        }
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
     }
     #[cfg(not(unix))]
     {
