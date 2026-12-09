@@ -46,13 +46,15 @@ The short version:
   these when changing either path.
 - A separate launch service is not the smallest first cut.
 - Secret values may enter an exec child only through config-authored
-  templates rendered from secret fields: `env` entries, or a secret-only
-  `command`/`stdin` template. Whatever an action author writes can expose the
-  value to local processes (`ps`, `/proc`), so prefer `http` or `stdin`.
+  templates rendered from secret fields:
+  - `env` entries,
+  - a secret-only `stdin` template (preferred for command-line reads),
+  - a secret-only `command` template (visible to local processes via `ps`
+    and `/proc`; prefer `stdin` or `http`).
   Agent-chosen parameters may never sit in the same argv or stdin as a secret,
-  and secret values must not appear in logs or audit records.
-- Do not present a secret-in-`argv`/`stdin` prohibition as an existing
-  guarantee: the validated templates can render one.
+  and secret values must not appear in logs or audit records. Do not present a
+  secret-in-`argv`/`stdin` prohibition as an existing guarantee: the validated
+  templates can render one.
 - Do not weaken the untrusted-host posture.
 - Record only names, paths, counts, and statuses in the audit log.
 - Add both positive and negative tests.
@@ -63,8 +65,8 @@ The short version:
 - Do not put secret values in:
   - process environment, except via config-authored exec `env` entries
     rendered from secret fields
-  - argv
-  - stdin
+  - argv, except via a config-authored secret-only template (prefer `stdin`)
+  - stdin, except via a config-authored secret-only template
   - HTTP headers sent to untrusted origins
   - log output
   - test assertions or fixtures that would leak the value

@@ -511,8 +511,12 @@ impl ProcessManager {
                 .open(&tmp)
                 .await;
             if let Ok(mut file) = opened {
-                if file.write_all(text.as_bytes()).await.is_ok() {
-                    drop(file);
+                let written = match file.write_all(text.as_bytes()).await {
+                    Ok(()) => file.flush().await.is_ok(),
+                    Err(_) => false,
+                };
+                drop(file);
+                if written {
                     let _ = tokio::fs::rename(&tmp, &self.inner.state_file).await;
                 } else {
                     let _ = tokio::fs::remove_file(&tmp).await;

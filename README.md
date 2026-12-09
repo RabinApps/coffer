@@ -412,7 +412,7 @@ processes running as the same local user.
   Fields and defaults:
   - `max_processes`: 4
   - `cpu_seconds`: 60 (RLIMIT_CPU on Unix)
-  - `memory_bytes`: 268435456 (256 MiB). Uses `RLIMIT_AS`; Linux only.
+  - `memory_bytes`: 536870912 (512 MiB). Uses `RLIMIT_AS`; Linux only.
   - `startup_timeout_ms`: 250
   CPU rlimits apply on Unix only; startup timeout applies on all platforms.
   Example:
