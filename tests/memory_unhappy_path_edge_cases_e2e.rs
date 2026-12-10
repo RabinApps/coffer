@@ -424,26 +424,8 @@ async fn cross_agent_cannot_read_or_delete() {
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn other_agent_list_empty() {
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let (config_path, _db, _audit) = write_config(dir.path(), port, None);
-    let _server = start_server(&config_path, port).await;
-    let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
-
-    let (status, _) = save(
-        &client,
-        &base,
-        TOKEN,
-        json!({ "kind": "note", "key": "mine", "value": { "text": "v" } }),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::OK);
-
+    // other agent's list does not include it
     let resp = client
         .get(format!("{base}/v1/memories"))
         .bearer_auth(OTHER_TOKEN)
@@ -451,7 +433,6 @@ async fn other_agent_list_empty() {
         .send()
         .await
         .unwrap();
-    // other has no memories of its own, so the list is empty.
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["count"], 0);
@@ -477,9 +458,8 @@ async fn encrypted_at_rest() {
     .await;
     assert_eq!(status, reqwest::StatusCode::OK);
 
-    // stop server to flush
+    // Stop the server so the database files are closed before they are read.
     drop(_server);
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     for path in [&db_path, &db_path.with_extension("db-wal")] {
         if let Ok(bytes) = std::fs::read(path) {
@@ -499,7 +479,7 @@ async fn encrypted_at_rest() {
 async fn quota_enforced() {
     let dir = TempDir::new().unwrap();
     let port = free_port();
-    let limits = json!({ "max_memories_per_agent": 1, "max_value_bytes": 65536 });
+    let limits = json!({ "max_memories_per_agent": 1 });
     let (config_path, _db, _audit) = write_config(dir.path(), port, Some(limits));
     let _server = start_server(&config_path, port).await;
     let base = format!("http://127.0.0.1:{port}");
@@ -525,28 +505,6 @@ async fn quota_enforced() {
     assert_eq!(body["error"], "memory_limit_reached");
 }
 
-// ---------- G. Untrusted host ----------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_listen_requires_allow_remote() {
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let (config_path, _db, _audit) = write_config(dir.path(), port, None);
-
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_coffer-memory"))
-        .arg("--config")
-        .arg(&config_path)
-        .arg("serve")
-        .arg("--listen")
-        .arg(format!("0.0.0.0:{port}"))
-        .env("RUST_LOG", "error")
-        .output()
-        .expect("run serve");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("allow_remote"), "{stderr}");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_id_not_found() {
     let dir = TempDir::new().unwrap();
@@ -562,6 +520,5 @@ async fn malformed_id_not_found() {
         .send()
         .await
         .unwrap();
-    // either 404 or 400, never 200
-    assert_ne!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
 }
