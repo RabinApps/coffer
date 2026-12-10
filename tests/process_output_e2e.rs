@@ -583,3 +583,57 @@ async fn logs_redacts_secret_spanning_chunk_boundary() {
         .send()
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_stream_catchup_and_redaction() {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), mock, port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+    let base = &broker.base;
+    let pid = start_process(&client, base, "chatty").await;
+
+    // Let the process emit and the buffer fill.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Open the stream and read a few SSE events.
+    let resp = client
+        .get(format!("{base}/v1/processes/{pid}/logs/stream"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    use futures_util::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut data_lines = 0usize;
+    while tokio::time::Instant::now() < deadline && data_lines < 3 {
+        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                data_lines = buf.lines().filter(|l| l.starts_with("data:")).count();
+            }
+            _ => break,
+        }
+    }
+
+    // Catch-up: we should have received at least one event.
+    assert!(data_lines >= 1, "no SSE data events received: {buf}");
+    // Redaction: the secret value must never appear; [REDACTED] should.
+    assert!(
+        !buf.contains(SECRET_VALUE),
+        "secret leaked in stream: {buf}"
+    );
+    assert!(buf.contains("[REDACTED]"), "not redacted in stream: {buf}");
+
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
