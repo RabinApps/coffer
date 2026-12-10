@@ -431,7 +431,7 @@ impl ProcessManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        kill_process_group(process_group).await;
+        kill_owned_process_group(process_group).await;
         record.status = "stopped".to_string();
         drop(guard);
         self.remove_pid(pid).await;
@@ -550,7 +550,7 @@ impl ProcessManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        kill_process_group(old_process_group).await;
+        kill_owned_process_group(old_process_group).await;
         self.remove_pid(old_pid).await;
 
         let child = match spawn_long_lived(&action, &fields, &params, record_limits).await {
@@ -933,6 +933,25 @@ async fn kill_process_group(pid: u32) {
             .await;
     }
 }
+async fn kill_owned_process_group(pgid: u32) {
+    // Trusted records know the group id they created. Signal it even if the
+    // leader has exited and getpgid can no longer verify it, so surviving
+    // workers are still cleaned up.
+    if pgid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pgid.to_string(), "/F", "/T"])
+            .status()
+            .await;
+    }
+}
 
 async fn spawn_long_lived(
     action: &ActionSpec,
@@ -1026,20 +1045,8 @@ async fn spawn_long_lived(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let _ = child.kill().await;
-                #[cfg(unix)]
                 if let Some(pid) = pid {
-                    if pid > 1 {
-                        unsafe {
-                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                if let Some(pid) = pid {
-                    let _ = tokio::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F", "/T"])
-                        .status()
-                        .await;
+                    kill_owned_process_group(pid).await;
                 }
                 bail!("process exited during startup: {status}");
             }
@@ -1051,20 +1058,8 @@ async fn spawn_long_lived(
             }
             Err(error) => {
                 let _ = child.kill().await;
-                #[cfg(unix)]
                 if let Some(pid) = pid {
-                    if pid > 1 {
-                        unsafe {
-                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                if let Some(pid) = pid {
-                    let _ = tokio::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F", "/T"])
-                        .status()
-                        .await;
+                    kill_owned_process_group(pid).await;
                 }
                 return Err(error.into());
             }
