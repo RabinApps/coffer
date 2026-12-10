@@ -274,3 +274,45 @@ async fn process_supervisor_endpoints() {
     let after_body: Value = after_stop.json().await.unwrap();
     assert_eq!(after_body["process"]["status"], "stopped");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_cleans_up_orphaned_process() {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), mock, port);
+    let mut broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+    let base = &broker.base;
+
+    let response = client
+        .post(format!("{base}/v1/use"))
+        .bearer_auth(AGENT_TOKEN)
+        .json(&json!({ "secret": "example", "action": "sleep" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let pid = body["result"]["pid"].as_u64().unwrap() as u32;
+
+    // Kill the broker without running its graceful shutdown, leaving an
+    // orphaned child and a state file behind.
+    broker.child.kill().unwrap();
+    let _ = broker.child.wait();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A new broker run performs orphan cleanup on startup.
+    let broker2 = start_broker(&config_path, port).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let still_alive = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 {pid} 2>/dev/null"))
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    assert!(!still_alive, "orphaned process {pid} is still running");
+
+    drop(broker2);
+}

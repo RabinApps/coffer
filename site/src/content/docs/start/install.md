@@ -33,7 +33,7 @@ prebuilt `coffer` and `coffer-memory` binaries for macOS (Apple silicon and
 Intel) and Linux (x86_64), with a SHA-256 checksum for each archive.
 
 ```bash
-VERSION=0.3.0
+VERSION=0.4.0
 TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 BASE=https://github.com/RabinApps/coffer/releases/download/v${VERSION}
 curl -fLO "${BASE}/coffer-v${VERSION}-${TARGET}.tar.gz" && \

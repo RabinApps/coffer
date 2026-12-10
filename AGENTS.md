@@ -5,7 +5,7 @@ This file tells an AI coding agent how to work in this repository.
 ## Repository identity
 
 - Repo: https://github.com/RabinApps/coffer
-- Current version: `0.3.0` (from `Cargo.toml`)
+- Current version: `0.4.0` (from `Cargo.toml`)
 - Default binary: `coffer`
 - Companion service: `coffer-memory`
 - Docs site: https://coffer.rabinapps.com

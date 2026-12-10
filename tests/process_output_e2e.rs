@@ -171,6 +171,16 @@ async fn start_broker(config_path: &Path, port: u16) -> Broker {
     panic!("coffer did not become healthy");
 }
 
+async fn start_broker_fixture() -> (TempDir, Broker, reqwest::Client) {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), mock, port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+    (dir, broker, client)
+}
+
 async fn start_process(client: &reqwest::Client, base: &str, action: &str) -> String {
     let resp = client
         .post(format!("{base}/v1/use"))
@@ -191,12 +201,7 @@ async fn start_process(client: &reqwest::Client, base: &str, action: &str) -> St
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_unauthenticated_refused() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "silent").await;
     let resp = client
@@ -214,12 +219,7 @@ async fn logs_unauthenticated_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_unknown_process_404() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let resp = client
         .get(format!("{base}/v1/processes/does-not-exist/logs"))
@@ -232,12 +232,7 @@ async fn logs_unknown_process_404() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_foreign_agent_404() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "silent").await;
     let resp = client
@@ -255,30 +250,125 @@ async fn logs_foreign_agent_404() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn logs_captures_stdout_and_stderr() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+async fn logs_stream_error_codes() {
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
-    let pid = start_process(&client, base, "chatty").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = start_process(&client, base, "silent").await;
+
+    // No token: unauthorized.
     let resp = client
-        .get(format!("{base}/v1/processes/{pid}/logs"))
-        .bearer_auth(AGENT_TOKEN)
+        .get(format!("{base}/v1/processes/{pid}/logs/stream"))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let body: Value = resp.json().await.unwrap();
-    let lines = body["lines"].as_array().unwrap();
-    let joined = lines
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Another agent's token: not found (no existence leak).
+    let resp = client
+        .get(format!("{base}/v1/processes/{pid}/logs/stream"))
+        .bearer_auth(OTHER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_restart_error_codes() {
+    let (_dir, broker, client) = start_broker_fixture().await;
+    let base = &broker.base;
+    let pid = start_process(&client, base, "silent").await;
+
+    // No token: unauthorized.
+    let resp = client
+        .post(format!("{base}/v1/processes/{pid}/restart"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Another agent's token: not found (no existence leak).
+    let resp = client
+        .post(format!("{base}/v1/processes/{pid}/restart"))
+        .bearer_auth(OTHER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_stop_error_codes() {
+    let (_dir, broker, client) = start_broker_fixture().await;
+    let base = &broker.base;
+    let pid = start_process(&client, base, "silent").await;
+
+    // No token: unauthorized.
+    let resp = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Another agent's token: not found (no existence leak).
+    let resp = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(OTHER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_captures_stdout_and_stderr() {
+    let (_dir, broker, client) = start_broker_fixture().await;
+    let base = &broker.base;
+    let pid = start_process(&client, base, "chatty").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut joined;
+    loop {
+        let resp = client
+            .get(format!("{base}/v1/processes/{pid}/logs"))
+            .bearer_auth(AGENT_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        let lines = body["lines"].as_array().unwrap();
+        joined = lines
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.contains("[stdout]") && joined.contains("[stderr]") {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert!(joined.contains("[stdout]"), "missing stdout tag: {joined}");
     assert!(joined.contains("[stderr]"), "missing stderr tag: {joined}");
     assert!(joined.contains("out:"), "missing stdout content: {joined}");
@@ -292,12 +382,7 @@ async fn logs_captures_stdout_and_stderr() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_redacts_secret_value() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -326,12 +411,7 @@ async fn logs_redacts_secret_value() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_empty_for_silent_process() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "silent").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -354,12 +434,7 @@ async fn logs_empty_for_silent_process() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_bounded_ring_buffer_drops_oldest() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "flooder").await;
     // Wait for the flooder to finish printing (600 lines) and settle.
@@ -394,12 +469,7 @@ async fn logs_bounded_ring_buffer_drops_oldest() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_survive_stop() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -427,12 +497,7 @@ async fn logs_survive_stop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_fresh_after_restart() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -463,12 +528,7 @@ async fn logs_fresh_after_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_fails_when_process_exits_during_startup() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let resp = client
         .post(format!("{base}/v1/use"))
@@ -491,14 +551,7 @@ async fn start_fails_when_process_exits_during_startup() {
 async fn logs_redacts_hex_and_base64_variants() {
     // The Redactor covers raw + hex + base64 variants. Verify a process that
     // echoes the secret as hex is still redacted.
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    // custom config with a process echoing hex of the secret is out of scope;
-    // instead reuse chatty which echoes raw secret and confirm redaction.
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -529,12 +582,7 @@ async fn logs_redacts_hex_and_base64_variants() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_redacts_secret_spanning_chunk_boundary() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "spanner").await;
     // Let the long line be emitted and mid-line flushed, then stop the
@@ -586,12 +634,7 @@ async fn logs_redacts_secret_spanning_chunk_boundary() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_stream_catchup_and_redaction() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
 
@@ -640,12 +683,7 @@ async fn logs_stream_catchup_and_redaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logs_stream_client_drop_no_panic() {
-    let mock = start_mock_openbao().await;
-    let dir = TempDir::new().unwrap();
-    let port = free_port();
-    let config_path = write_config(dir.path(), mock, port);
-    let broker = start_broker(&config_path, port).await;
-    let client = reqwest::Client::new();
+    let (_dir, broker, client) = start_broker_fixture().await;
     let base = &broker.base;
     let pid = start_process(&client, base, "chatty").await;
 

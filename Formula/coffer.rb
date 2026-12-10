@@ -5,7 +5,7 @@
 class Coffer < Formula
   desc "Credential broker and encrypted memory store for AI agents"
   homepage "https://github.com/RabinApps/coffer"
-  version "0.3.0"
+  version "0.4.0"
   license "MIT"
 
   on_macos do

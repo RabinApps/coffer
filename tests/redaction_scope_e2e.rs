@@ -272,6 +272,29 @@ async fn short_string_in_used_field_is_still_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_absent_from_audit_log_and_output() {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let (config_path, audit_path) = write_config(dir.path(), mock, port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = use_action(&client, &broker.base, "numeric", "print_value").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {body}");
+    assert!(
+        !body.contains(LONG_SECRET),
+        "secret leaked in response: {body}"
+    );
+
+    let audit = read_audit(&audit_path);
+    assert!(
+        !audit.contains(LONG_SECRET),
+        "secret leaked in audit log: {audit}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secret_in_output_is_redacted() {
     let mock = start_mock_openbao().await;
     let dir = TempDir::new().unwrap();
