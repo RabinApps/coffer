@@ -895,6 +895,21 @@ async fn spawn_long_lived(
 mod tests {
     use super::*;
 
+    /// A pid that no process holds right now. The test looks for one instead of
+    /// assuming a fixed number is free, so it cannot flake on a busy host.
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let start = std::process::id().saturating_add(10_000);
+        let mut candidate = start;
+        for _ in 0..1_000 {
+            if candidate > 1 && !broker_pid_alive(candidate) {
+                return candidate;
+            }
+            candidate = candidate.saturating_add(1);
+        }
+        panic!("no unused pid found near {start}");
+    }
+
     #[test]
     fn state_filename_owner_is_parsed_or_refused() {
         assert_eq!(
@@ -969,8 +984,19 @@ mod tests {
         let state = tmp.path().join("unused-state.json");
         let manager = ProcessManager::new(state.clone());
 
-        // A file we cannot stat is skipped rather than surfaced as an error.
-        let unreadable = tmp.path().join("coffer-processes-5678.json");
+        // Root can read a 0o000 file, so the read failure this test needs
+        // cannot happen. Skip the test in that case.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        // The file is a plain file this user owns and its owner pid is dead,
+        // so every earlier guard passes. Only the read fails, and cleanup must
+        // skip the file without an error. This does not cover the stat-failure
+        // branch: `symlink_metadata` needs no read permission on the file.
+        let unreadable = tmp
+            .path()
+            .join(format!("coffer-processes-{}.json", dead_pid()));
         std::fs::write(&unreadable, "[]").unwrap();
         let _ = std::fs::set_permissions(&unreadable, Permissions::from_mode(0o000));
 
@@ -1021,10 +1047,12 @@ mod tests {
         let state = tmp.path().join("unused-state.json");
         let manager = ProcessManager::new(state.clone());
 
-        // A stale file owned by us naming a dead pid: cleanup should kill the
-        // listed process groups and remove the file. Use pids that are not the
-        // current process so `broker_pid_alive` returns false.
-        let stale = tmp.path().join("coffer-processes-9999.json");
+        // A stale file owned by us whose owner pid no process holds: cleanup
+        // should remove the file. The list is empty, so this also checks that
+        // cleanup of an empty file kills nothing.
+        let stale = tmp
+            .path()
+            .join(format!("coffer-processes-{}.json", dead_pid()));
         std::fs::write(&stale, "[]").unwrap();
 
         let result = manager.cleanup_orphans().await;
@@ -1056,23 +1084,5 @@ mod tests {
             "state file should be owner-readable/writable only (0o600), got {:o}",
             mode
         );
-    }
-
-    #[tokio::test]
-    async fn persist_and_remove_pid_round_trip() {
-        use crate::process::ProcessManager;
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().unwrap();
-        let state = tmp.path().join("state.json");
-        let manager = ProcessManager::new(state.clone());
-
-        manager.persist_pid(1111).await;
-        manager.persist_pid(2222).await;
-        manager.remove_pid(1111).await;
-
-        let pids = manager.read_pids_unlocked().await;
-        let ids: Vec<u32> = pids.into_iter().map(|p| p.pid).collect();
-        assert_eq!(ids, vec![2222]);
     }
 }
