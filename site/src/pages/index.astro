@@ -1,12 +1,15 @@
 ---
 import '../styles/home.css';
 import { REFERRER } from '../security.mjs';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const repo = 'https://github.com/RabinApps/coffer';
-const version = '0.4.0';
+const cargoToml = readFileSync(resolve(process.cwd(), '..', 'Cargo.toml'), 'utf8');
+const version = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1] ?? '0.0.0';
 const target = 'aarch64-apple-darwin';
 const installCmd = [
-  `VERSION=${version}`,
+  `VERSION=$(curl -fsSL https://api.github.com/repos/RabinApps/coffer/releases/latest | sed -n 's/.*"tag_name": *"v\\([^"]*\\)".*/\\1/p')`,
   `TARGET=${target}   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu`,
   `BASE=${repo}/releases/download/v\${VERSION}`,
   `curl -fLO "\${BASE}/coffer-v\${VERSION}-\${TARGET}.tar.gz" && \\`,
