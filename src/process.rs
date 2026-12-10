@@ -664,15 +664,16 @@ impl ProcessManager {
         // Stop accepting restarts and wait for monitor tasks to settle before
         // taking the process snapshot.
         self.inner.shutting_down.store(true, Ordering::SeqCst);
-        let handles = std::mem::take(&mut *self.inner.monitor_handles.lock().unwrap());
-        for handle in handles {
-            let _ = handle.await;
-        }
         // Wait for starts that are still in their startup window, so their
-        // children are committed or killed before we take the snapshot.
+        // children are committed or killed before we take the snapshot. This
+        // also lets any monitor they spawn register its handle.
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.inner.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             sleep(Duration::from_millis(10)).await;
+        }
+        let handles = std::mem::take(&mut *self.inner.monitor_handles.lock().unwrap());
+        for handle in handles {
+            let _ = handle.await;
         }
         let ids: Vec<(String, String)> = {
             let guard = self.inner.records.lock().await;
