@@ -874,10 +874,7 @@ async fn kill_process_group(pid: u32) {
         // Only signal a group this pid leads. A reused pid that is not a group
         // leader is skipped, so we never signal the broker's or runner's group.
         let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
-        // If the leader has already exited, getpgid fails with ESRCH but the
-        // process group it led may still contain workers. Keep the group target
-        // in that case; only skip a group that clearly belongs to someone else.
-        if pgid >= 0 && pgid != pid as libc::pid_t {
+        if pgid != pid as libc::pid_t {
             return;
         }
         unsafe {
@@ -985,8 +982,20 @@ async fn spawn_long_lived(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let _ = child.kill().await;
+                #[cfg(unix)]
                 if let Some(pid) = pid {
-                    kill_process_group(pid).await;
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                if let Some(pid) = pid {
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F", "/T"])
+                        .status()
+                        .await;
                 }
                 bail!("process exited during startup: {status}");
             }
@@ -998,8 +1007,20 @@ async fn spawn_long_lived(
             }
             Err(error) => {
                 let _ = child.kill().await;
+                #[cfg(unix)]
                 if let Some(pid) = pid {
-                    kill_process_group(pid).await;
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                if let Some(pid) = pid {
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F", "/T"])
+                        .status()
+                        .await;
                 }
                 return Err(error.into());
             }
