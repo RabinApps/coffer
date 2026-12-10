@@ -115,7 +115,7 @@ struct ProcessManagerInner {
     /// Starts that have spawned a child but not committed or discarded it.
     /// Shutdown waits for this to reach zero so no child is left unrecorded.
     in_flight: AtomicUsize,
-    monitor_count: AtomicUsize,
+    monitor_handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     shutting_down: std::sync::atomic::AtomicBool,
 }
 
@@ -128,7 +128,7 @@ impl ProcessManager {
                 state_lock: Mutex::new(()),
                 counter: Mutex::new(0),
                 in_flight: AtomicUsize::new(0),
-                monitor_count: AtomicUsize::new(0),
+                monitor_handles: std::sync::Mutex::new(Vec::new()),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
             }),
         }
@@ -664,9 +664,9 @@ impl ProcessManager {
         // Stop accepting restarts and wait for monitor tasks to settle before
         // taking the process snapshot.
         self.inner.shutting_down.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while self.inner.monitor_count.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            sleep(Duration::from_millis(10)).await;
+        let handles = std::mem::take(&mut *self.inner.monitor_handles.lock().unwrap());
+        for handle in handles {
+            let _ = handle.await;
         }
         // Wait for starts that are still in their startup window, so their
         // children are committed or killed before we take the snapshot.
@@ -710,9 +710,8 @@ impl ProcessManager {
     }
 
     fn spawn_monitor(&self, agent: String, id: String) {
-        self.inner.monitor_count.fetch_add(1, Ordering::SeqCst);
         let manager = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _ = manager.set_monitor_active(&agent, &id, true).await;
             loop {
                 if manager.inner.shutting_down.load(Ordering::SeqCst) {
@@ -760,8 +759,8 @@ impl ProcessManager {
                 }
             }
             let _ = manager.set_monitor_active(&agent, &id, false).await;
-            manager.inner.monitor_count.fetch_sub(1, Ordering::SeqCst);
         });
+        self.inner.monitor_handles.lock().unwrap().push(handle);
     }
 
     /// The saved action definition a process was started from. The API uses it
