@@ -67,6 +67,10 @@ struct ProcessRecord {
     child: Arc<Mutex<Option<Child>>>,
     /// Bounded ring buffer of redacted stdout/stderr lines.
     output: Arc<Mutex<VecDeque<String>>>,
+    /// Monotonic count of lines ever pushed (including dropped ones).
+    output_total: Arc<AtomicUsize>,
+    /// Broadcast channel for live tailing of the output buffer.
+    output_tx: tokio::sync::broadcast::Sender<(usize, String)>,
     /// Redactor built from the secret fields of this process.
     redactor: Arc<Redactor>,
 }
@@ -300,6 +304,8 @@ impl ProcessManager {
             }
             let placeholder_child = Arc::new(Mutex::new(None));
             let output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_BUFFER_LINES)));
+            let output_total = Arc::new(AtomicUsize::new(0));
+            let (output_tx, _) = tokio::sync::broadcast::channel(1024);
             let redactor = Arc::new(Redactor::from_fields(&fields));
             let record = ProcessRecord {
                 id: id.clone(),
@@ -324,16 +330,23 @@ impl ProcessManager {
                 limits,
                 child: placeholder_child,
                 output: output.clone(),
+                output_total: output_total.clone(),
+                output_tx: output_tx.clone(),
                 redactor: redactor.clone(),
             };
             guard.insert(id.clone(), record);
         }
 
         // Fetch the output buffer and redactor stored in the placeholder record.
-        let (start_output, start_redactor) = {
+        let (start_output, start_output_total, start_output_tx, start_redactor) = {
             let guard = self.inner.records.lock().await;
             let record = guard.get(&id).unwrap();
-            (record.output.clone(), record.redactor.clone())
+            (
+                record.output.clone(),
+                record.output_total.clone(),
+                record.output_tx.clone(),
+                record.redactor.clone(),
+            )
         };
         let mut child = match spawn_long_lived(
             &action,
@@ -341,6 +354,8 @@ impl ProcessManager {
             &params,
             limits,
             start_output,
+            start_output_total,
+            start_output_tx,
             start_redactor,
         )
         .await
@@ -393,17 +408,28 @@ impl ProcessManager {
             let guard = self.inner.records.lock().await;
             if let Some(record) = guard.get(&id) {
                 let output = record.output.clone();
+                let output_total = record.output_total.clone();
+                let output_tx = record.output_tx.clone();
                 let redactor = record.redactor.clone();
                 if let Some(stdout) = child_stdout {
                     tokio::spawn(capture_output(
                         stdout,
                         "stdout",
                         output.clone(),
+                        output_total.clone(),
+                        output_tx.clone(),
                         redactor.clone(),
                     ));
                 }
                 if let Some(stderr) = child_stderr {
-                    tokio::spawn(capture_output(stderr, "stderr", output, redactor));
+                    tokio::spawn(capture_output(
+                        stderr,
+                        "stderr",
+                        output,
+                        output_total,
+                        output_tx,
+                        redactor,
+                    ));
                 }
             }
         }
@@ -599,6 +625,8 @@ impl ProcessManager {
         self.remove_pid(old_pid).await;
 
         let restart_output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_BUFFER_LINES)));
+        let restart_output_total = Arc::new(AtomicUsize::new(0));
+        let (restart_output_tx, _) = tokio::sync::broadcast::channel(1024);
         let restart_redactor = Arc::new(Redactor::from_fields(&fields));
         let mut child = match spawn_long_lived(
             &action,
@@ -606,6 +634,8 @@ impl ProcessManager {
             &params,
             record_limits,
             restart_output.clone(),
+            restart_output_total.clone(),
+            restart_output_tx.clone(),
             restart_redactor.clone(),
         )
         .await
@@ -644,6 +674,8 @@ impl ProcessManager {
                     record.started_at_unix = started_at_unix;
                     record.child = child.clone();
                     record.output = restart_output.clone();
+                    record.output_total = restart_output_total.clone();
+                    record.output_tx = restart_output_tx.clone();
                     record.redactor = restart_redactor.clone();
                     record.launch_generation = record.launch_generation.wrapping_add(1);
                     committed_launch_generation = record.launch_generation;
@@ -666,13 +698,31 @@ impl ProcessManager {
         // Capture redacted stdout/stderr into the process ring buffer.
         if let Some(stdout) = restart_stdout {
             let output = restart_output.clone();
+            let output_total = restart_output_total.clone();
+            let output_tx = restart_output_tx.clone();
             let redactor = restart_redactor.clone();
-            tokio::spawn(capture_output(stdout, "stdout", output, redactor));
+            tokio::spawn(capture_output(
+                stdout,
+                "stdout",
+                output,
+                output_total,
+                output_tx,
+                redactor,
+            ));
         }
         if let Some(stderr) = restart_stderr {
             let output = restart_output.clone();
+            let output_total = restart_output_total.clone();
+            let output_tx = restart_output_tx.clone();
             let redactor = restart_redactor.clone();
-            tokio::spawn(capture_output(stderr, "stderr", output, redactor));
+            tokio::spawn(capture_output(
+                stderr,
+                "stderr",
+                output,
+                output_total,
+                output_tx,
+                redactor,
+            ));
         }
 
         let should_spawn_monitor = {
@@ -739,6 +789,30 @@ impl ProcessManager {
         }
         let output = record.output.lock().await;
         Ok(output.iter().cloned().collect())
+    }
+
+    /// Return the handles needed to tail a process output stream live.
+    pub async fn output_stream_handles(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Result<(
+        Arc<Mutex<VecDeque<String>>>,
+        Arc<AtomicUsize>,
+        tokio::sync::broadcast::Receiver<(usize, String)>,
+    )> {
+        let guard = self.inner.records.lock().await;
+        let record = guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        Ok((
+            record.output.clone(),
+            record.output_total.clone(),
+            record.output_tx.subscribe(),
+        ))
     }
 
     pub async fn effective_restart_backoff(&self, id: &str) -> Option<Duration> {
@@ -1038,12 +1112,15 @@ async fn kill_owned_process_group(pgid: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_long_lived(
     action: &ActionSpec,
     fields: &BTreeMap<String, serde_json::Value>,
     params: &BTreeMap<String, serde_json::Value>,
     limits: ProcessLimits,
     output: Arc<Mutex<VecDeque<String>>>,
+    output_total: Arc<AtomicUsize>,
+    output_tx: tokio::sync::broadcast::Sender<(usize, String)>,
     redactor: Arc<Redactor>,
 ) -> Result<tokio::process::Child> {
     let ActionSpec::Exec {
@@ -1133,6 +1210,8 @@ async fn spawn_long_lived(
             stdout,
             "stdout",
             output.clone(),
+            output_total.clone(),
+            output_tx.clone(),
             redactor.clone(),
         ));
     }
@@ -1141,6 +1220,8 @@ async fn spawn_long_lived(
             stderr,
             "stderr",
             output.clone(),
+            output_total.clone(),
+            output_tx.clone(),
             redactor.clone(),
         ));
     }
@@ -1176,11 +1257,14 @@ async fn spawn_long_lived(
 }
 
 /// Read a child stream until EOF, redacting each completed line and storing
-/// it in the bounded output ring buffer.
+/// it in the bounded output ring buffer. Also broadcasts each stored line on
+/// `output_tx` so streaming callers can tail the buffer without polling.
 async fn capture_output<R>(
     mut reader: R,
     stream: &'static str,
     output: Arc<Mutex<VecDeque<String>>>,
+    output_total: Arc<AtomicUsize>,
+    output_tx: tokio::sync::broadcast::Sender<(usize, String)>,
     redactor: Arc<Redactor>,
 ) where
     R: AsyncRead + Unpin,
@@ -1199,7 +1283,12 @@ async fn capture_output<R>(
             Ok(0) => {
                 if !pending.is_empty() {
                     let redacted = redactor.redact(&pending);
-                    push_output(&output, format!("[{stream}] {redacted}"));
+                    push_output(
+                        &output,
+                        &output_total,
+                        &output_tx,
+                        format!("[{stream}] {redacted}"),
+                    );
                 }
                 break;
             }
@@ -1210,7 +1299,12 @@ async fn capture_output<R>(
                     let line = pending[..idx].to_string();
                     pending = pending[idx + 1..].to_string();
                     let redacted = redactor.redact(&line);
-                    push_output(&output, format!("[{stream}] {redacted}"));
+                    push_output(
+                        &output,
+                        &output_total,
+                        &output_tx,
+                        format!("[{stream}] {redacted}"),
+                    );
                 }
                 // Flush a chunk only when enough bytes have accumulated, keeping
                 // `overlap` bytes behind so secrets crossing the boundary stay
@@ -1220,7 +1314,12 @@ async fn capture_output<R>(
                     let chunk = pending[..emit_len].to_string();
                     pending = pending[emit_len..].to_string();
                     let redacted = redactor.redact(&chunk);
-                    push_output(&output, format!("[{stream}] {redacted}"));
+                    push_output(
+                        &output,
+                        &output_total,
+                        &output_tx,
+                        format!("[{stream}] {redacted}"),
+                    );
                 }
             }
             Err(_) => break,
@@ -1228,15 +1327,22 @@ async fn capture_output<R>(
     }
 }
 
-fn push_output(output: &Arc<Mutex<VecDeque<String>>>, line: String) {
+fn push_output(
+    output: &Arc<Mutex<VecDeque<String>>>,
+    output_total: &Arc<AtomicUsize>,
+    output_tx: &tokio::sync::broadcast::Sender<(usize, String)>,
+    line: String,
+) {
     // Best-effort: if the lock is held, drop the line rather than block the
     // reader. Output capture is best-effort debugging data.
     if let Ok(mut guard) = output.try_lock() {
         if guard.len() >= OUTPUT_BUFFER_LINES {
             guard.pop_front();
         }
-        guard.push_back(line);
+        guard.push_back(line.clone());
     }
+    let idx = output_total.fetch_add(1, Ordering::SeqCst);
+    let _ = output_tx.send((idx, line));
 }
 
 #[cfg(test)]

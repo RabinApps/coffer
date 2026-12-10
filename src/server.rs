@@ -9,8 +9,10 @@ use crate::redact::Redactor;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream::unfold;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -552,6 +554,104 @@ pub async fn process_logs(
     Ok(Json(serde_json::json!({ "ok": true, "lines": lines })))
 }
 
+pub async fn process_logs_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
+{
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(
+            &config,
+            "/v1/processes/{id}/logs/stream",
+            &headers,
+            peer.0,
+        )
+        .await);
+    };
+    let (buffer, total, rx) = state
+        .processes
+        .output_stream_handles(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+
+    // pending: lines queued to send; next_idx: monotonic index of next line to send.
+    let initial = (buffer, total, rx, Vec::<String>::new(), 0usize, false);
+    let stream = unfold(initial, |mut st| async move {
+        let (buffer, total, rx, pending, next_idx, snapshot_done) = &mut st;
+        // Drain queued lines first.
+        if !pending.is_empty() {
+            let line = pending.remove(0);
+            return Some((Ok(Event::default().data(line)), st));
+        }
+        if !*snapshot_done {
+            // Snapshot current buffer and enqueue all of it.
+            let snap = {
+                let guard = buffer.lock().await;
+                guard.iter().cloned().collect::<Vec<_>>()
+            };
+            let total_now = total.load(std::sync::atomic::Ordering::SeqCst);
+            let base = total_now.saturating_sub(snap.len());
+            for line in snap {
+                pending.push(line);
+            }
+            *next_idx = base + pending.len();
+            *snapshot_done = true;
+            if !pending.is_empty() {
+                let line = pending.remove(0);
+                return Some((Ok(Event::default().data(line)), st));
+            }
+        }
+        // Wait for new lines.
+        match rx.recv().await {
+            Ok((idx, line)) => {
+                if idx < *next_idx {
+                    // Already sent; skip ahead.
+                    let mut cur = (idx, line);
+                    while cur.0 < *next_idx {
+                        match rx.recv().await {
+                            Ok(x) => cur = x,
+                            Err(_) => return None,
+                        }
+                    }
+                    *next_idx = cur.0 + 1;
+                    Some((Ok(Event::default().data(cur.1)), st))
+                } else {
+                    *next_idx = idx + 1;
+                    Some((Ok(Event::default().data(line)), st))
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Re-sync from buffer.
+                let snap = {
+                    let guard = buffer.lock().await;
+                    guard.iter().cloned().collect::<Vec<_>>()
+                };
+                let total_now = total.load(std::sync::atomic::Ordering::SeqCst);
+                let base = total_now.saturating_sub(snap.len());
+                for line in snap {
+                    pending.push(line);
+                }
+                let already = next_idx.saturating_sub(base);
+                for _ in 0..already.min(pending.len()) {
+                    pending.remove(0);
+                }
+                if !pending.is_empty() {
+                    let line = pending.remove(0);
+                    *next_idx += 1;
+                    return Some((Ok(Event::default().data(line)), st));
+                }
+                None
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+        }
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
 pub async fn process_stop(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -751,6 +851,7 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
         .route("/v1/processes/{id}", get(process_status))
         .route("/v1/processes/{id}/ready", get(process_ready))
         .route("/v1/processes/{id}/logs", get(process_logs))
+        .route("/v1/processes/{id}/logs/stream", get(process_logs_stream))
         .route("/v1/processes/{id}/stop", post(process_stop))
         .route("/v1/processes/{id}/restart", post(process_restart))
         .route("/v1/token/renew", post(renew))
