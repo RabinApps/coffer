@@ -27,6 +27,8 @@ pub struct ProcessInfo {
 #[derive(Serialize, Deserialize)]
 struct PersistedProcess {
     pid: u32,
+    #[serde(default)]
+    process_group: u32,
 }
 
 struct ProcessRecord {
@@ -38,6 +40,9 @@ struct ProcessRecord {
     fields: BTreeMap<String, Value>,
     params: BTreeMap<String, serde_json::Value>,
     pid: u32,
+    /// Process group id used for cleanup. For these children it is the child
+    /// pid, because they are spawned as group leaders.
+    process_group: u32,
     started_at_unix: u64,
     status: String,
     exit_code: Option<i32>,
@@ -110,6 +115,8 @@ struct ProcessManagerInner {
     /// Starts that have spawned a child but not committed or discarded it.
     /// Shutdown waits for this to reach zero so no child is left unrecorded.
     in_flight: AtomicUsize,
+    monitor_count: AtomicUsize,
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
 impl ProcessManager {
@@ -121,6 +128,8 @@ impl ProcessManager {
                 state_lock: Mutex::new(()),
                 counter: Mutex::new(0),
                 in_flight: AtomicUsize::new(0),
+                monitor_count: AtomicUsize::new(0),
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -175,13 +184,19 @@ impl ProcessManager {
                 Ok(text) => text,
                 Err(_) => continue,
             };
-            let pids: Vec<u32> = serde_json::from_str::<Vec<PersistedProcess>>(&text)
+            let groups: Vec<u32> = serde_json::from_str::<Vec<PersistedProcess>>(&text)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|item| item.pid)
+                .map(|item| {
+                    if item.process_group == 0 {
+                        item.pid
+                    } else {
+                        item.process_group
+                    }
+                })
                 .collect();
-            for pid in pids {
-                kill_process_group(pid).await;
+            for group in groups {
+                kill_process_group(group).await;
             }
             let _ = tokio::fs::remove_file(&path).await;
         }
@@ -282,6 +297,7 @@ impl ProcessManager {
                 fields: fields.clone(),
                 params: params.clone(),
                 pid: 0,
+                process_group: 0,
                 started_at_unix,
                 status: "starting".to_string(),
                 exit_code: None,
@@ -320,6 +336,7 @@ impl ProcessManager {
             match guard.get_mut(&id) {
                 Some(record) if record.status == "starting" => {
                     record.pid = pid;
+                    record.process_group = pid;
                     record.status = "running".to_string();
                     record.child = child.clone();
                     record.launch_generation = record.launch_generation.wrapping_add(1);
@@ -337,7 +354,7 @@ impl ProcessManager {
                 }
             }
         }
-        self.persist_pid(pid).await;
+        self.persist_pid(pid, pid).await;
 
         if action_max_restarts > 0 {
             self.spawn_monitor(agent.to_string(), id.clone());
@@ -408,12 +425,13 @@ impl ProcessManager {
             return Ok(());
         }
         let pid = record.pid;
+        let process_group = record.process_group;
         if let Some(child) = record.child.lock().await.take() {
             let mut child = child;
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        kill_process_group(pid).await;
+        kill_process_group(process_group).await;
         record.status = "stopped".to_string();
         drop(guard);
         self.remove_pid(pid).await;
@@ -445,6 +463,9 @@ impl ProcessManager {
     }
 
     async fn restart_body(&self, agent: &str, id: &str, automatic: bool) -> Result<ProcessInfo> {
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(RestartError::Stopped.into());
+        }
         let mut guard = self.inner.records.lock().await;
         {
             let record = guard.get(id).ok_or(RestartError::NotFound)?;
@@ -496,7 +517,16 @@ impl ProcessManager {
         // Reserve the restart before spawning: the status and counters reject
         // a second concurrent restart, and the generation detects a stop that
         // arrives during the spawn.
-        let (old_pid, old_child, action, fields, params, record_limits, generation) = {
+        let (
+            old_pid,
+            old_process_group,
+            old_child,
+            action,
+            fields,
+            params,
+            record_limits,
+            generation,
+        ) = {
             let record = guard.get_mut(id).ok_or(RestartError::NotFound)?;
             let generation = record.stop_generation;
             record.status = "restarting".to_string();
@@ -504,6 +534,7 @@ impl ProcessManager {
             record.last_restart = Some(Instant::now());
             (
                 record.pid,
+                record.process_group,
                 record.child.clone(),
                 record.action.clone(),
                 record.fields.clone(),
@@ -519,7 +550,7 @@ impl ProcessManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        kill_process_group(old_pid).await;
+        kill_process_group(old_process_group).await;
         self.remove_pid(old_pid).await;
 
         let child = match spawn_long_lived(&action, &fields, &params, record_limits).await {
@@ -549,6 +580,7 @@ impl ProcessManager {
                     if record.stop_generation == generation && record.status == "restarting" =>
                 {
                     record.pid = new_pid;
+                    record.process_group = new_pid;
                     record.status = "running".to_string();
                     record.exit_code = None;
                     record.started_at_unix = started_at_unix;
@@ -569,7 +601,7 @@ impl ProcessManager {
             kill_process_group(new_pid).await;
             return Err(RestartError::Stopped.into());
         }
-        self.persist_pid(new_pid).await;
+        self.persist_pid(new_pid, new_pid).await;
 
         let should_spawn_monitor = {
             let guard = self.inner.records.lock().await;
@@ -636,6 +668,13 @@ impl ProcessManager {
     }
 
     pub async fn stop_all(&self) -> Result<()> {
+        // Stop accepting restarts and wait for monitor tasks to settle before
+        // taking the process snapshot.
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.inner.monitor_count.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
         // Wait for starts that are still in their startup window, so their
         // children are committed or killed before we take the snapshot.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -678,10 +717,14 @@ impl ProcessManager {
     }
 
     fn spawn_monitor(&self, agent: String, id: String) {
+        self.inner.monitor_count.fetch_add(1, Ordering::SeqCst);
         let manager = self.clone();
         tokio::spawn(async move {
             let _ = manager.set_monitor_active(&agent, &id, true).await;
             loop {
+                if manager.inner.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let status = match manager.status(&agent, &id).await {
                     Ok(value) => value,
@@ -724,6 +767,7 @@ impl ProcessManager {
                 }
             }
             let _ = manager.set_monitor_active(&agent, &id, false).await;
+            manager.inner.monitor_count.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -746,10 +790,10 @@ impl ProcessManager {
         format!("proc-{}-{}", std::process::id(), *counter)
     }
 
-    async fn persist_pid(&self, pid: u32) {
+    async fn persist_pid(&self, pid: u32, process_group: u32) {
         let _guard = self.inner.state_lock.lock().await;
         let mut pids = self.read_pids_unlocked().await;
-        pids.push(PersistedProcess { pid });
+        pids.push(PersistedProcess { pid, process_group });
         self.write_pids_unlocked(&pids).await;
     }
 
@@ -1214,7 +1258,7 @@ mod tests {
         // Persist one pid via the public API. `start` calls `persist_pid` after
         // spawning, but we avoid spawning a real child here. Instead, persist
         // directly through the inner helper that is the code under test.
-        manager.persist_pid(4242).await;
+        manager.persist_pid(4242, 4242).await;
 
         let meta = std::fs::metadata(&state).unwrap();
         let mode = meta.permissions().mode() & 0o7777;
