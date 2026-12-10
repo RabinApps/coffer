@@ -1185,6 +1185,13 @@ async fn capture_output<R>(
 ) where
     R: AsyncRead + Unpin,
 {
+    // Keep a tail of the accumulated (unflushed) bytes unemitted so that a
+    // secret straddling a flush boundary is never split across two redaction
+    // passes. Carry over twice the longest variant so neither the prefix nor
+    // the suffix of a straddling secret is emitted unredacted.
+    let overlap = (2 * redactor.max_variant_len())
+        .saturating_sub(1)
+        .clamp(1, MAX_OUTPUT_LINE_BYTES / 2);
     let mut buf = [0u8; 4096];
     let mut pending = String::new();
     loop {
@@ -1198,15 +1205,21 @@ async fn capture_output<R>(
             }
             Ok(n) => {
                 pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                // Flush complete lines.
                 while let Some(idx) = pending.find('\n') {
                     let line = pending[..idx].to_string();
                     pending = pending[idx + 1..].to_string();
                     let redacted = redactor.redact(&line);
                     push_output(&output, format!("[{stream}] {redacted}"));
                 }
-                if pending.len() > MAX_OUTPUT_LINE_BYTES {
-                    let line = std::mem::take(&mut pending);
-                    let redacted = redactor.redact(&line);
+                // Flush a chunk only when enough bytes have accumulated, keeping
+                // `overlap` bytes behind so secrets crossing the boundary stay
+                // in `pending` and are redacted with later data.
+                while pending.len() >= MAX_OUTPUT_LINE_BYTES + overlap {
+                    let emit_len = pending.len() - overlap;
+                    let chunk = pending[..emit_len].to_string();
+                    pending = pending[emit_len..].to_string();
+                    let redacted = redactor.redact(&chunk);
                     push_output(&output, format!("[{stream}] {redacted}"));
                 }
             }

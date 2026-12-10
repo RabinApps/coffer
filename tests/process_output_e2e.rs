@@ -110,6 +110,14 @@ fn write_config(dir: &std::path::Path, mock: SocketAddr, broker_port: u16) -> st
                                 "timeout": 5,
                                 "long_lived": true,
                                 "max_restarts": 0
+                            },
+                            "spanner": {
+                                "type": "exec",
+                                "command": ["/bin/sh", "-c", "python3 -c \"import os,sys; sys.stdout.write('x'*4088 + os.environ['APP_TOKEN'] + 'y'*10); sys.stdout.flush()\"; sleep 30"],
+                                "timeout": 5,
+                                "long_lived": true,
+                                "max_restarts": 0,
+                                "env": [ { "name": "APP_TOKEN", "template": "{{value}}" } ]
                             }
                         }
                     }
@@ -171,7 +179,12 @@ async fn start_process(client: &reqwest::Client, base: &str, action: &str) -> St
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK, "{}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "{}",
+        resp.text().await.unwrap_or_default()
+    );
     let body: Value = resp.json().await.unwrap();
     body["result"]["process_id"].as_str().unwrap().to_string()
 }
@@ -368,7 +381,10 @@ async fn logs_bounded_ring_buffer_drops_oldest() {
     assert!(!first.ends_with("line-0]"), "oldest not dropped: {first}");
     // Newest retained.
     let last = lines[lines.len() - 1].as_str().unwrap();
-    assert!(last.contains("line-599") || last.contains("line-5"), "newest missing: {last}");
+    assert!(
+        last.contains("line-599") || last.contains("line-5"),
+        "newest missing: {last}"
+    );
     let _ = client
         .post(format!("{base}/v1/processes/{pid}/stop"))
         .bearer_auth(AGENT_TOKEN)
@@ -500,7 +516,67 @@ async fn logs_redacts_hex_and_base64_variants() {
         .map(|v| v.as_str().unwrap())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!joined.contains(SECRET_VALUE), "raw secret leaked: {joined}");
+    assert!(
+        !joined.contains(SECRET_VALUE),
+        "raw secret leaked: {joined}"
+    );
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_redacts_secret_spanning_chunk_boundary() {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), mock, port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+    let base = &broker.base;
+    let pid = start_process(&client, base, "spanner").await;
+    // Let the long line be emitted and mid-line flushed, then stop the
+    // process so the carried-over tail is flushed and redacted.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = client
+        .get(format!("{base}/v1/processes/{pid}/logs"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let joined = body["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prefix = &SECRET_VALUE[..8];
+    assert!(
+        !joined.contains(prefix),
+        "secret prefix leaked across boundary: {}",
+        &joined[..joined.len().min(80)]
+    );
+    assert!(
+        !joined.contains(SECRET_VALUE),
+        "secret leaked across boundary: {}",
+        &joined[..joined.len().min(80)]
+    );
+    assert!(
+        joined.contains("[REDACTED]"),
+        "not redacted: {}",
+        &joined[..joined.len().min(80)]
+    );
     let _ = client
         .post(format!("{base}/v1/processes/{pid}/stop"))
         .bearer_auth(AGENT_TOKEN)

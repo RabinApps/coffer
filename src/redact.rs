@@ -111,6 +111,13 @@ impl Redactor {
         Self { variants }
     }
 
+    /// Length in bytes of the longest redaction variant. Used by callers that
+    /// stream text in chunks to keep a tail of that size unflushed, so a secret
+    /// straddling a chunk boundary is never split across two redaction passes.
+    pub fn max_variant_len(&self) -> usize {
+        self.variants.iter().map(|v| v.len()).max().unwrap_or(0)
+    }
+
     pub fn redact(&self, text: &str) -> String {
         let mut output = text.to_string();
         for variant in &self.variants {
