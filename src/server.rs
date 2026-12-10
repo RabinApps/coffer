@@ -4,6 +4,7 @@ use crate::auth::authenticate;
 use crate::config::{ActionSpec, ConfigStore};
 use crate::error::ApiError;
 use crate::openbao::{OpenBaoClient, TokenSource};
+use crate::process::RestartError;
 use crate::redact::Redactor;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub started: Instant,
     /// Slots for running actions; see [`MAX_CONCURRENT_USES`].
     pub uses: Arc<Semaphore>,
+    /// Supervisor for long-lived child processes.
+    pub processes: Arc<crate::process::ProcessManager>,
 }
 
 impl AppState {
@@ -52,12 +55,16 @@ impl AppState {
             // bounced to an attacker-controlled origin.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let processes = Arc::new(crate::process::ProcessManager::new(
+            std::env::temp_dir().join(format!("coffer-processes-{}.json", std::process::id())),
+        ));
         Ok(Self {
             config,
             openbao: Arc::new(openbao),
             action_client,
             started: Instant::now(),
             uses: Arc::new(Semaphore::new(MAX_CONCURRENT_USES)),
+            processes,
         })
     }
 }
@@ -138,6 +145,7 @@ fn busy() -> ApiError {
         detail: Some(format!(
             "too many concurrent uses (limit {MAX_CONCURRENT_USES}); retry shortly"
         )),
+        retry_after: None,
     }
 }
 
@@ -345,26 +353,74 @@ pub async fn use_secret(
     }
     let redactor = Redactor::from_fields(&fields);
 
-    let outcome = match action {
-        ActionSpec::Http { .. } => {
-            run_http(
-                &state.action_client,
-                action,
-                &fields,
-                &request.params,
-                &redactor,
+    // Each outcome carries whether the value is child or upstream text. Only
+    // that text goes through the redactor. Broker-generated fields (the
+    // process ID, PID, and status) are built by Coffer itself and are never
+    // passed to `redact_value`, so a secret value can never damage an
+    // identifier the caller needs to reach the process.
+    let mut started_launch_generation = None;
+    let outcome = if let ActionSpec::Exec {
+        long_lived: true, ..
+    } = action
+    {
+        match state
+            .processes
+            .start(
+                &agent_name,
+                action.clone(),
+                fields.clone(),
+                request.params.clone(),
+                agent.process_limits,
+                &request.secret,
+                &request.action,
             )
             .await
+        {
+            Ok(info) => {
+                started_launch_generation = Some(info.launch_generation);
+                Ok((
+                    json!({
+                        "process_id": info.id,
+                        "pid": info.pid,
+                        "status": info.status,
+                    }),
+                    false,
+                ))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "long-lived process start failed");
+                Err(crate::actions::ActionFailure {
+                    forbidden: false,
+                    kind: "process_start",
+                })
+            }
         }
-        ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
+    } else {
+        let run = match action {
+            ActionSpec::Http { .. } => {
+                run_http(
+                    &state.action_client,
+                    action,
+                    &fields,
+                    &request.params,
+                    &redactor,
+                )
+                .await
+            }
+            ActionSpec::Exec { .. } => run_exec(action, &fields, &request.params, &redactor).await,
+        };
+        run.map(|value| (value, true))
     };
 
     match outcome {
-        Ok(mut result) => {
-            redactor.redact_value(&mut result);
+        Ok((mut result, redact)) => {
+            if redact {
+                redactor.redact_value(&mut result);
+            }
             // The action has already run, so if this record cannot be written,
-            // the result is withheld rather than returned unaudited.
-            audit_or_fail(
+            // the result is withheld rather than returned unaudited. For a
+            // long-lived child, stop it if the audit record cannot be written.
+            let audit_outcome = audit_or_fail(
                 &config,
                 json!({
                     "event": "use",
@@ -376,7 +432,21 @@ pub async fn use_secret(
                     "status": "ok",
                 }),
             )
-            .await?;
+            .await;
+            if audit_outcome.is_err() {
+                if let Some(process_id) = result.get("process_id").and_then(|value| value.as_str())
+                {
+                    let _ = state
+                        .processes
+                        .stop_if_launch_generation(
+                            &agent_name,
+                            process_id,
+                            started_launch_generation.unwrap_or(0),
+                        )
+                        .await;
+                }
+            }
+            audit_outcome?;
 
             Ok(Json(json!({
                 "ok": true,
@@ -404,6 +474,194 @@ pub async fn use_secret(
             } else {
                 // Never relay the underlying error text: URLs can contain
                 // substituted secret values.
+                Err(ApiError::upstream())
+            }
+        }
+    }
+}
+
+pub async fn process_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(&config, "/v1/processes/{id}", &headers, peer.0).await);
+    };
+    let info = state
+        .processes
+        .status(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true, "process": info })))
+}
+
+pub async fn process_ready(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(
+            refuse_unauthenticated(&config, "/v1/processes/{id}/ready", &headers, peer.0).await,
+        );
+    };
+    let ready = state
+        .processes
+        .ready(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true, "ready": ready })))
+}
+
+pub async fn process_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(
+            refuse_unauthenticated(&config, "/v1/processes/{id}/stop", &headers, peer.0).await,
+        );
+    };
+    state
+        .processes
+        .stop(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn process_restart(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, agent)) = authenticate(&config, &headers) else {
+        return Err(refuse_unauthenticated(
+            &config,
+            "/v1/processes/{id}/restart",
+            &headers,
+            peer.0,
+        )
+        .await);
+    };
+    let (secret_name, action_name) = state
+        .processes
+        .action_identity(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    // Re-check the current policy: a removed or changed action must not
+    // relaunch with the saved definition, even if the agent's token is still
+    // valid.
+    let saved_action = state
+        .processes
+        .action_spec(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    let current_action = agent
+        .secrets
+        .get(&secret_name)
+        .and_then(|spec| spec.actions.get(&action_name));
+    let permitted = current_action == Some(&saved_action);
+    if !permitted {
+        audit_or_fail(
+            &config,
+            json!({
+                "event": "denied",
+                "agent": agent_name,
+                "secret": audit_field(&secret_name),
+                "action": audit_field(&action_name),
+                "reason": "unknown_action",
+                "status": "denied",
+                "route": "restart",
+            }),
+        )
+        .await?;
+        return Err(ApiError::forbidden("action not allowed"));
+    }
+    // Record a value-free attempt before the saved secret fields are reused.
+    audit_or_fail(
+        &config,
+        json!({
+            "event": "attempt",
+            "agent": agent_name,
+            "secret": audit_field(&secret_name),
+            "action": audit_field(&action_name),
+            "param_keys": Vec::<String>::new(),
+            "status": "started",
+            "route": "restart",
+        }),
+    )
+    .await?;
+    let started = Instant::now();
+    match state.processes.restart(&agent_name, &id).await {
+        Ok(info) => {
+            let launch_generation = info.launch_generation;
+            let outcome = audit_or_fail(
+                &config,
+                json!({
+                    "event": "restart",
+                    "agent": agent_name,
+                    "secret": audit_field(&secret_name),
+                    "action": audit_field(&action_name),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "status": "ok",
+                    "route": "restart",
+                }),
+            )
+            .await;
+            if outcome.is_err() {
+                // Do not leave a replacement running without an outcome record,
+                // but only stop the replacement this request started.
+                let _ = state
+                    .processes
+                    .stop_if_launch_generation(&agent_name, &id, launch_generation)
+                    .await;
+                outcome?;
+            }
+            Ok(Json(serde_json::json!({ "ok": true, "process": info })))
+        }
+        Err(error) => {
+            let reason = error
+                .downcast_ref::<RestartError>()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "restart_failed".to_string());
+            let _ = audit_or_fail(
+                &config,
+                json!({
+                    "event": "error",
+                    "agent": agent_name,
+                    "secret": audit_field(&secret_name),
+                    "action": audit_field(&action_name),
+                    "reason": reason,
+                    "status": "error",
+                    "route": "restart",
+                }),
+            )
+            .await;
+            if let Some(restart_error) = error.downcast_ref::<RestartError>() {
+                match restart_error {
+                    RestartError::BackoffNotElapsed { remaining_ms } => {
+                        let seconds = remaining_ms.div_ceil(1000);
+                        Err(ApiError::restart_backoff(seconds.max(1)))
+                    }
+                    RestartError::RestartLimitReached => Err(ApiError::restart_limit_reached()),
+                    RestartError::ProcessLimitReached => Err(ApiError::process_limit_reached()),
+                    RestartError::Busy | RestartError::NotExited | RestartError::Stopped => {
+                        Err(ApiError::process_conflict())
+                    }
+                    RestartError::NotFound => Err(ApiError::not_found()),
+                }
+            } else {
                 Err(ApiError::upstream())
             }
         }
@@ -456,6 +714,10 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
         .route("/v1/secrets", get(secrets))
         .route("/v1/secrets/{name}", get(secret_meta))
         .route("/v1/use", post(use_secret))
+        .route("/v1/processes/{id}", get(process_status))
+        .route("/v1/processes/{id}/ready", get(process_ready))
+        .route("/v1/processes/{id}/stop", post(process_stop))
+        .route("/v1/processes/{id}/restart", post(process_restart))
         .route("/v1/token/renew", post(renew))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);
@@ -473,15 +735,24 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "cannot install Ctrl-C handler; shutdown waits for SIGTERM");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                // Do not complete on a registration error: that would shut the
+                // broker down at startup.
+                tracing::error!(%error, "cannot install SIGTERM handler; shutdown waits for Ctrl-C");
+                std::future::pending::<()>().await;
+            }
         }
     };
 

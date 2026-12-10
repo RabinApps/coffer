@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -115,6 +115,48 @@ pub struct Agent {
     pub token_sha256: String,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretSpec>,
+    #[serde(default)]
+    pub process_limits: ProcessLimits,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessLimits {
+    #[serde(default = "default_max_processes")]
+    pub max_processes: u32,
+    #[serde(default = "default_cpu_seconds")]
+    pub cpu_seconds: u64,
+    #[serde(default = "default_memory_bytes")]
+    pub memory_bytes: u64,
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+}
+
+fn default_max_processes() -> u32 {
+    4
+}
+
+fn default_cpu_seconds() -> u64 {
+    60
+}
+
+fn default_memory_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+fn default_startup_timeout_ms() -> u64 {
+    250
+}
+
+impl Default for ProcessLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: default_max_processes(),
+            cpu_seconds: default_cpu_seconds(),
+            memory_bytes: default_memory_bytes(),
+            startup_timeout_ms: default_startup_timeout_ms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -136,7 +178,24 @@ pub struct SecretSpec {
     pub actions: BTreeMap<String, ActionSpec>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A config-authored, secret-sourced environment entry for `exec` actions.
+///
+/// The name is the environment variable name. The template is rendered from
+/// secret fields only, for example `"{{value}}"` or `"{{field.FOO}}"`. The
+/// broker fills these entries after `env_clear`. The rendered value becomes a
+/// real environment variable in the child process and is readable through
+/// `/proc` and similar mechanisms by the same user or root; Coffer only keeps
+/// the raw secret out of its own logs and results.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvEntry {
+    /// Environment variable name, for example `"APP_TOKEN"`.
+    pub name: String,
+    /// Secret-sourced template, for example `"{{value}}"`.
+    pub template: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ActionSpec {
     Http {
@@ -162,6 +221,25 @@ pub enum ActionSpec {
         /// host. Without it, `exec` is refused unless `trusted_host` is true.
         #[serde(default)]
         allow_on_untrusted_host: bool,
+        /// When true, the action launches a long-lived child process instead of
+        /// running to completion. The process keeps running until stopped.
+        #[serde(default)]
+        long_lived: bool,
+        /// Maximum number of automatic or manual restarts allowed.
+        #[serde(default = "default_max_restarts")]
+        max_restarts: u32,
+        /// Initial backoff between restarts, in milliseconds.
+        #[serde(default = "default_restart_backoff_ms")]
+        restart_backoff_ms: u64,
+        /// Config-authored, secret-sourced environment entries.
+        ///
+        /// Each entry is rendered from secret fields only and applied after
+        /// `env_clear`. The rendered value becomes a real environment variable
+        /// in the child and is readable through `/proc` and similar mechanisms
+        /// by the same user or root; Coffer only keeps it out of its own logs
+        /// and results.
+        #[serde(default)]
+        env: Vec<EnvEntry>,
     },
 }
 
@@ -201,6 +279,54 @@ fn reject_secret_with_param(arguments: &[&String]) -> Result<()> {
 }
 
 /// Checks a configured timeout: finite, positive, and at most the maximum.
+/// Validates a single exec environment variable name. Names must not be empty,
+/// contain `=`, a newline, a carriage return, or NUL, and must not contain
+/// placeholders. Duplicate names are checked by the caller, because that is a
+/// property of the whole entry list.
+fn validate_env_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("exec env entry name cannot be empty");
+    }
+    if name.contains('=') || name.contains('\n') || name.contains('\r') || name.contains('\0') {
+        bail!("exec env entry name is malformed (may not contain '=', newline, or NUL): {name}");
+    }
+    if name.contains("{{") {
+        bail!("exec env entry name may not contain placeholders: {name}");
+    }
+    Ok(())
+}
+
+/// Validates a complete exec environment entry list: every name and template,
+/// plus uniqueness of names. This is the single source of truth used by both
+/// configuration loading and action execution.
+pub fn validate_env_entries(entries: &[EnvEntry]) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        validate_env_name(&entry.name)?;
+        if !names.insert(&entry.name) {
+            bail!("exec env entry names must be unique: {}", entry.name);
+        }
+        if entry.template.is_empty() {
+            bail!("exec env entry template cannot be empty");
+        }
+        for captures in PLACEHOLDER.captures_iter(&entry.template) {
+            let key = &captures[1];
+            if key.starts_with("param.") {
+                bail!("exec env entry may not depend on a parameter: {key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_max_restarts() -> u32 {
+    5
+}
+
+fn default_restart_backoff_ms() -> u64 {
+    1000
+}
+
 pub fn validate_timeout(timeout: f64) -> Result<()> {
     if !timeout.is_finite() || timeout <= 0.0 {
         bail!("timeout must be a positive number");
@@ -250,6 +376,10 @@ impl ActionSpec {
                 stdin,
                 timeout,
                 allow_on_untrusted_host,
+                long_lived,
+                max_restarts: _,
+                restart_backoff_ms: _,
+                env,
                 ..
             } => {
                 // `exec` runs a program on the Coffer host with the secret in
@@ -273,6 +403,39 @@ impl ActionSpec {
                 templates.extend(stdin.iter());
                 reject_secret_with_param(&templates)?;
                 validate_timeout(*timeout)?;
+                if *long_lived && stdin.is_some() {
+                    bail!("long_lived exec actions cannot use stdin");
+                }
+                // Reject when an env entry is secret-sourced while a parameter
+                // placeholder appears in command or stdin.
+                let mut env_has_secret = false;
+                for entry in env {
+                    for captures in PLACEHOLDER.captures_iter(&entry.template) {
+                        let key = &captures[1];
+                        if key == "value" || key == "username" || key.starts_with("field.") {
+                            env_has_secret = true;
+                        }
+                    }
+                }
+                let mut cmd_has_param = false;
+                for text in &templates {
+                    for captures in PLACEHOLDER.captures_iter(text) {
+                        if captures[1].starts_with("param.") {
+                            cmd_has_param = true;
+                        }
+                    }
+                }
+                if env_has_secret && cmd_has_param {
+                    bail!(
+                        "exec action combines a secret-sourced env entry with a parameter \
+                         placeholder in command or stdin"
+                    );
+                }
+
+                // Environment entries are config-authored secret-sourced values.
+                // They must not be chosen by the agent, and they must be rendered
+                // from secret fields, not treated as raw environment values.
+                validate_env_entries(env)?;
             }
         }
         Ok(())
@@ -397,6 +560,7 @@ mod tests {
             "agent".to_string(),
             Agent {
                 token_sha256: "a".repeat(64),
+                process_limits: ProcessLimits::default(),
                 secrets: BTreeMap::from([(
                     "demo".to_string(),
                     SecretSpec {
@@ -413,6 +577,10 @@ mod tests {
                                 allow_params: false,
                                 timeout: 30.0,
                                 allow_on_untrusted_host: false,
+                                long_lived: false,
+                                max_restarts: 5,
+                                restart_backoff_ms: 1000,
+                                env: Vec::new(),
                             },
                         )]),
                     },
@@ -452,6 +620,10 @@ mod tests {
             allow_params: true,
             timeout,
             allow_on_untrusted_host: false,
+            long_lived: false,
+            max_restarts: 5,
+            restart_backoff_ms: 1000,
+            env: Vec::new(),
         }
     }
 
@@ -746,6 +918,156 @@ mod tests {
         with_action(exec(&["/bin/echo", "{{param.x}}"], 30.0))
             .validate()
             .unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_exec_env_entry_name() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: String::new(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_placeholder_exec_env_entry_name() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "{{value}}".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_empty_exec_env_entry_template() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: String::new(),
+            }];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_param_placeholder_in_exec_env_entry_template() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{param.x}}".to_string(),
+            }];
+        }
+        let error = format!("{:#}", with_action(action).validate().unwrap_err());
+        assert!(error.contains("parameter"), "{error}");
+    }
+
+    #[test]
+    fn accepts_valid_exec_env_entry() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        with_action(action).validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_secret_env_with_param_in_argv() {
+        // A parameter can never render next to a secret-sourced env entry: the
+        // two channels would meet in the same child process.
+        let mut action = exec(&["/bin/sh", "-c", "{{param.x}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        let error = format!("{:#}", with_action(action).validate().unwrap_err());
+        assert!(error.contains("secret-sourced env entry"), "{error}");
+    }
+
+    #[test]
+    fn rejects_secret_env_with_param_in_stdin() {
+        let mut action = exec(&["/bin/cat"], 30.0);
+        if let ActionSpec::Exec { stdin, env, .. } = &mut action {
+            *stdin = Some("{{param.x}}".to_string());
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{field.token}}".to_string(),
+            }];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn accepts_secret_env_with_secret_only_argv() {
+        // Args that read only the secret are fine: no agent-chosen text is
+        // involved, so no parameter can be steered next to the secret.
+        let mut action = exec(&["/bin/echo", "{{value}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_TOKEN".to_string(),
+                template: "{{value}}".to_string(),
+            }];
+        }
+        with_action(action).validate().unwrap();
+    }
+
+    #[test]
+    fn accepts_param_argv_with_non_secret_env() {
+        let mut action = exec(&["/bin/echo", "{{param.x}}"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![EnvEntry {
+                name: "APP_MODE".to_string(),
+                template: "literal".to_string(),
+            }];
+        }
+        with_action(action).validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_exec_env_entry_names() {
+        let mut action = exec(&["/bin/echo", "hi"], 30.0);
+        if let ActionSpec::Exec { env, .. } = &mut action {
+            *env = vec![
+                EnvEntry {
+                    name: "APP_TOKEN".to_string(),
+                    template: "{{value}}".to_string(),
+                },
+                EnvEntry {
+                    name: "APP_TOKEN".to_string(),
+                    template: "{{field.other}}".to_string(),
+                },
+            ];
+        }
+        assert!(with_action(action).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_exec_env_entry_name() {
+        for name in ["APP=TOKEN", "APP\nTOKEN", "APP\rTOKEN", "APP\0TOKEN"] {
+            let mut action = exec(&["/bin/echo", "hi"], 30.0);
+            if let ActionSpec::Exec { env, .. } = &mut action {
+                *env = vec![EnvEntry {
+                    name: name.to_string(),
+                    template: "{{value}}".to_string(),
+                }];
+            }
+            assert!(
+                with_action(action).validate().is_err(),
+                "name {name:?} should be rejected"
+            );
+        }
     }
 
     #[test]

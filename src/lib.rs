@@ -15,6 +15,7 @@ pub mod config;
 pub mod error;
 pub mod memory;
 pub mod openbao;
+pub mod process;
 pub mod redact;
 pub mod render;
 pub mod server;

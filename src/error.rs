@@ -12,6 +12,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub detail: Option<String>,
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -20,6 +21,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             code: "unauthorized",
             detail: None,
+            retry_after: None,
         }
     }
 
@@ -28,6 +30,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             code: "forbidden",
             detail: Some(detail.into()),
+            retry_after: None,
         }
     }
 
@@ -36,6 +39,7 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
             detail: None,
+            retry_after: None,
         }
     }
 
@@ -44,6 +48,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code: "bad_request",
             detail: Some(detail.into()),
+            retry_after: None,
         }
     }
 
@@ -53,6 +58,7 @@ impl ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: "payload_too_large",
             detail: None,
+            retry_after: None,
         }
     }
 
@@ -62,6 +68,45 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code: "memory_limit_reached",
             detail: Some(detail.into()),
+            retry_after: None,
+        }
+    }
+
+    pub fn restart_backoff(retry_after: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "restart_backoff",
+            detail: Some("restart backoff not elapsed".to_string()),
+            retry_after: Some(retry_after),
+        }
+    }
+
+    pub fn restart_limit_reached() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "restart_limit_reached",
+            detail: Some("restart limit reached".to_string()),
+            retry_after: None,
+        }
+    }
+
+    /// A restart would exceed the agent's `max_processes` limit.
+    pub fn process_limit_reached() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "process_limit_reached",
+            detail: Some("per-agent process limit reached".to_string()),
+            retry_after: None,
+        }
+    }
+
+    /// A process is starting or restarting, or a restart was stopped.
+    pub fn process_conflict() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "process_conflict",
+            detail: Some("process is not ready to restart".to_string()),
+            retry_after: None,
         }
     }
 
@@ -70,6 +115,7 @@ impl ApiError {
             status: StatusCode::BAD_GATEWAY,
             code: "upstream_error",
             detail: None,
+            retry_after: None,
         }
     }
 
@@ -78,6 +124,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal_error",
             detail: None,
+            retry_after: None,
         }
     }
 }
@@ -89,6 +136,14 @@ impl IntoResponse for ApiError {
             "error": self.code,
             "detail": self.detail,
         });
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }

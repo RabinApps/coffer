@@ -102,6 +102,11 @@ async fn main() -> Result<()> {
 
     let state = server::AppState::new(store, token)?;
 
+    // Best-effort cleanup of processes left by a previous broker instance.
+    if let Err(error) = state.processes.cleanup_orphans().await {
+        tracing::warn!(%error, "orphan process cleanup failed");
+    }
+
     // Best-effort: renew on startup, then every 12 hours. The config is read
     // again here, so a reload that turned trust off cannot reach a token file.
     match state.config.get() {
@@ -122,7 +127,14 @@ async fn main() -> Result<()> {
         Duration::from_secs(12 * 60 * 60),
     ));
 
-    server::serve(addr, state).await
+    // Let Axum stop accepting requests and drain in-flight responses first,
+    // then stop the supervised children. This keeps the shutdown order
+    // without a separate signal race in `main`.
+    let result = server::serve(addr, state.clone()).await;
+    if let Err(error) = state.processes.stop_all().await {
+        tracing::warn!(%error, "process shutdown failed");
+    }
+    result
 }
 
 /// Chooses where the OpenBao token comes from. A token file is only honoured
