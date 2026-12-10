@@ -285,7 +285,7 @@ impl ProcessManager {
                 .filter(|r| r.agent == agent && (r.status == "running" || r.status == "starting"))
                 .count();
             if in_flight >= limits.max_processes as usize {
-                bail!("per-agent process limit reached");
+                return Err(RestartError::ProcessLimitReached.into());
             }
             let placeholder_child = Arc::new(Mutex::new(None));
             let record = ProcessRecord {

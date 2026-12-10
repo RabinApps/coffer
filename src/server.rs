@@ -390,11 +390,13 @@ pub async fn use_secret(
             Err(error) => {
                 tracing::warn!(%error, "long-lived process start failed");
                 // A per-agent process limit refusal is a 409, not a generic
-                // upstream error, so the agent can tell the two apart.
-                let kind = if error
-                    .to_string()
-                    .contains("per-agent process limit reached")
-                {
+                // upstream error, so the agent can tell the two apart. Match on
+                // the typed error rather than its display text.
+                let is_process_limit = error
+                    .downcast_ref::<crate::process::RestartError>()
+                    .map(|e| matches!(e, crate::process::RestartError::ProcessLimitReached))
+                    .unwrap_or(false);
+                let kind = if is_process_limit {
                     "process_limit"
                 } else {
                     "process_start"
