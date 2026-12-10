@@ -11,18 +11,18 @@ class Coffer < Formula
   on_macos do
     on_arm do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "015f68fcf81d711d30c97ff08f7473ede54d6973644ba3be5245d5f2b8a91ea0"
+      sha256 "c57944f3374c15c015fb3b84b509c6dcf1db70041d7765f1943febdbb2950396"
     end
     on_intel do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "67ee1364b0242655158453b0c73b0e33594c6dcca4e6127031e712cb5ea4ab44"
+      sha256 "08df08df7edf02628fa7c436de1112749dde3242b9ec552dcdb00fffd49eac3b"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/RabinApps/coffer/releases/download/v#{version}/coffer-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "d075e3735f65d7646490f6fc197d2f72539bc3453c60970c2eaa4b854ec9e53b"
+      sha256 "9036772fbe4d4250c1902991d61bc55a6985d5dd37b7420fcb25744872e3e77e"
     end
   end
 
