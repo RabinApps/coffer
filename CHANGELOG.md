@@ -74,6 +74,10 @@ Follow these steps in order when upgrading from 0.3.0.
   exec runtime, long-lived processes, OpenBao failures, audit, untrusted host).
   A process-limit refusal during start now returns `process_limit_reached`
   (409) instead of a generic upstream error.
+- `tests/memory_unhappy_path_edge_cases_e2e.rs`: an extensive black-box
+  unhappy-path and security edge-case suite for coffer-memory (auth,
+  malformed input, secret guard, per-agent scoping, encryption at rest,
+  quota, untrusted host).
 
 ## [0.3.0] - 2026-12-05
 
