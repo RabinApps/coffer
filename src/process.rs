@@ -1335,13 +1335,17 @@ fn push_output(
 ) {
     // Best-effort: if the lock is held, drop the line rather than block the
     // reader. Output capture is best-effort debugging data.
-    if let Ok(mut guard) = output.try_lock() {
+    let idx = if let Ok(mut guard) = output.try_lock() {
         if guard.len() >= OUTPUT_BUFFER_LINES {
             guard.pop_front();
         }
         guard.push_back(line.clone());
-    }
-    let idx = output_total.fetch_add(1, Ordering::SeqCst);
+        // Increment the counter while holding the buffer lock so readers that
+        // snapshot under the same lock see a consistent (buffer, total) pair.
+        output_total.fetch_add(1, Ordering::SeqCst)
+    } else {
+        output_total.fetch_add(1, Ordering::SeqCst)
+    };
     let _ = output_tx.send((idx, line));
 }
 

@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use futures_util::stream::unfold;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -578,29 +578,30 @@ pub async fn process_logs_stream(
         .map_err(|_| ApiError::not_found())?;
 
     // pending: lines queued to send; next_idx: monotonic index of next line to send.
-    let initial = (buffer, total, rx, Vec::<String>::new(), 0usize, false);
+    let initial = (buffer, total, rx, VecDeque::<String>::new(), 0usize, false);
     let stream = unfold(initial, |mut st| async move {
         let (buffer, total, rx, pending, next_idx, snapshot_done) = &mut st;
         // Drain queued lines first.
         if !pending.is_empty() {
-            let line = pending.remove(0);
+            let line = pending.pop_front().unwrap();
             return Some((Ok(Event::default().data(line)), st));
         }
         if !*snapshot_done {
             // Snapshot current buffer and enqueue all of it.
-            let snap = {
+            let (snap, total_now) = {
                 let guard = buffer.lock().await;
-                guard.iter().cloned().collect::<Vec<_>>()
+                let snap: Vec<_> = guard.iter().cloned().collect();
+                let t = total.load(std::sync::atomic::Ordering::SeqCst);
+                (snap, t)
             };
-            let total_now = total.load(std::sync::atomic::Ordering::SeqCst);
             let base = total_now.saturating_sub(snap.len());
             for line in snap {
-                pending.push(line);
+                pending.push_back(line);
             }
             *next_idx = base + pending.len();
             *snapshot_done = true;
             if !pending.is_empty() {
-                let line = pending.remove(0);
+                let line = pending.pop_front().unwrap();
                 return Some((Ok(Event::default().data(line)), st));
             }
         }
@@ -624,26 +625,37 @@ pub async fn process_logs_stream(
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                // Re-sync from buffer.
-                let snap = {
+                // Re-sync from buffer, sending only lines not yet sent.
+                let (snap, total_now) = {
                     let guard = buffer.lock().await;
-                    guard.iter().cloned().collect::<Vec<_>>()
+                    let snap: Vec<_> = guard.iter().cloned().collect();
+                    let t = total.load(std::sync::atomic::Ordering::SeqCst);
+                    (snap, t)
                 };
-                let total_now = total.load(std::sync::atomic::Ordering::SeqCst);
                 let base = total_now.saturating_sub(snap.len());
-                for line in snap {
-                    pending.push(line);
-                }
-                let already = next_idx.saturating_sub(base);
-                for _ in 0..already.min(pending.len()) {
-                    pending.remove(0);
+                let first_new = (*next_idx).saturating_sub(base);
+                for (i, line) in snap.into_iter().enumerate() {
+                    if i >= first_new {
+                        pending.push_back(line);
+                    }
                 }
                 if !pending.is_empty() {
-                    let line = pending.remove(0);
-                    *next_idx += 1;
+                    let line = pending.pop_front().unwrap();
+                    *next_idx = base + first_new + 1;
                     return Some((Ok(Event::default().data(line)), st));
                 }
-                None
+                // Nothing new yet; wait for the next broadcast.
+                loop {
+                    match rx.recv().await {
+                        Ok((idx, line)) => {
+                            if idx >= *next_idx {
+                                *next_idx = idx + 1;
+                                return Some((Ok(Event::default().data(line)), st));
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
