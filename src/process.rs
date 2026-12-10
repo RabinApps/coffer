@@ -19,6 +19,9 @@ pub struct ProcessInfo {
     pub status: String,
     pub started_at_unix: u64,
     pub exit_code: Option<i32>,
+    /// Generation of the committed child. A rollback stops the process only
+    /// when this generation is still current.
+    pub launch_generation: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +49,7 @@ struct ProcessRecord {
     /// commits the replacement when it is unchanged, so a stop that arrives
     /// during the spawn wins.
     stop_generation: u64,
+    launch_generation: u64,
     limits: ProcessLimits,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -274,6 +278,7 @@ impl ProcessManager {
                 restart_count: 0,
                 last_restart: None,
                 stop_generation: 0,
+                launch_generation: 0,
                 limits,
                 child: placeholder_child,
             };
@@ -304,6 +309,7 @@ impl ProcessManager {
                     record.pid = pid;
                     record.status = "running".to_string();
                     record.child = child.clone();
+                    record.launch_generation = record.launch_generation.wrapping_add(1);
                 }
                 // `stop` was called during startup: discard the new child.
                 _ => {
@@ -340,17 +346,31 @@ impl ProcessManager {
                             .await
                             .unwrap_or(action_restart_backoff);
                         tokio::time::sleep(backoff).await;
+                        // Re-check after the backoff: a stop or a manual restart
+                        // may have changed the process while we slept.
+                        let status = match manager.status(&monitor_agent, &monitor_id).await {
+                            Ok(value) => value,
+                            Err(_) => break,
+                        };
+                        if status.status == "stopped" || status.status == "failed" {
+                            break;
+                        }
+                        if status.status != "exited" {
+                            continue;
+                        }
                         match manager.auto_restart(&monitor_agent, &monitor_id).await {
                             Ok(_) => {}
                             Err(error) => {
-                                // A manual restart or a stop can win during the
-                                // backoff sleep. Re-check those instead of
-                                // marking a live or stopped process failed.
+                                // A manual restart, a stop, or a capacity
+                                // refusal can win during the backoff sleep.
+                                // Re-check those instead of marking a live or
+                                // stopped process failed.
                                 let retry = matches!(
                                     error.downcast_ref::<RestartError>(),
                                     Some(RestartError::Busy)
                                         | Some(RestartError::NotExited)
                                         | Some(RestartError::BackoffNotElapsed { .. })
+                                        | Some(RestartError::ProcessLimitReached)
                                 );
                                 if !retry {
                                     break;
@@ -362,22 +382,59 @@ impl ProcessManager {
             });
         }
 
+        let launch_generation = self
+            .inner
+            .records
+            .lock()
+            .await
+            .get(&id)
+            .map(|record| record.launch_generation)
+            .unwrap_or(0);
+
         Ok(ProcessInfo {
             id,
             pid,
             status: "running".to_string(),
             started_at_unix,
             exit_code: None,
+            launch_generation,
         })
     }
 
     pub async fn stop(&self, agent: &str, id: &str) -> Result<()> {
+        self.stop_inner(agent, id, None).await
+    }
+
+    /// Stop only when the committed launch generation still matches. Used to
+    /// roll back a request without killing a replacement another request made.
+    pub async fn stop_if_launch_generation(
+        &self,
+        agent: &str,
+        id: &str,
+        launch_generation: u64,
+    ) -> Result<()> {
+        self.stop_inner(agent, id, Some(launch_generation)).await
+    }
+
+    async fn stop_inner(
+        &self,
+        agent: &str,
+        id: &str,
+        launch_generation: Option<u64>,
+    ) -> Result<()> {
         let mut guard = self.inner.records.lock().await;
         let record = guard
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
         if record.agent != agent {
             bail!("process not owned by this agent");
+        }
+        if let Some(expected) = launch_generation {
+            if record.launch_generation != expected {
+                // The replacement this request started is no longer current;
+                // leave the newer process running.
+                return Ok(());
+            }
         }
         // Invalidate any restart that is in flight, so it cannot commit a
         // replacement after this stop reports success.
@@ -521,6 +578,7 @@ impl ProcessManager {
             .as_secs();
         let child = Arc::new(Mutex::new(Some(child)));
 
+        let mut committed_launch_generation = 0;
         let accepted = {
             let mut guard = self.inner.records.lock().await;
             match guard.get_mut(id) {
@@ -532,6 +590,8 @@ impl ProcessManager {
                     record.exit_code = None;
                     record.started_at_unix = started_at_unix;
                     record.child = child.clone();
+                    record.launch_generation = record.launch_generation.wrapping_add(1);
+                    committed_launch_generation = record.launch_generation;
                     true
                 }
                 _ => false,
@@ -554,6 +614,7 @@ impl ProcessManager {
             status: "running".to_string(),
             started_at_unix,
             exit_code: None,
+            launch_generation: committed_launch_generation,
         })
     }
 
@@ -580,6 +641,7 @@ impl ProcessManager {
             status: record.status.clone(),
             started_at_unix: record.started_at_unix,
             exit_code: record.exit_code,
+            launch_generation: record.launch_generation,
         })
     }
 
@@ -630,6 +692,19 @@ impl ProcessManager {
             bail!("process not owned by this agent");
         }
         Ok((record.secret_name.clone(), record.action_name.clone()))
+    }
+
+    /// The saved action definition a process was started from. The API uses it
+    /// to refuse a restart after an operator changes the action.
+    pub async fn action_spec(&self, agent: &str, id: &str) -> Result<ActionSpec> {
+        let guard = self.inner.records.lock().await;
+        let record = guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        Ok(record.action.clone())
     }
 
     async fn next_id(&self) -> String {

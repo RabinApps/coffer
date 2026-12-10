@@ -186,7 +186,7 @@ pub struct SecretSpec {
 /// real environment variable in the child process and is readable through
 /// `/proc` and similar mechanisms by the same user or root; Coffer only keeps
 /// the raw secret out of its own logs and results.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvEntry {
     /// Environment variable name, for example `"APP_TOKEN"`.
@@ -195,7 +195,7 @@ pub struct EnvEntry {
     pub template: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ActionSpec {
     Http {

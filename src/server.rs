@@ -358,6 +358,7 @@ pub async fn use_secret(
     // process ID, PID, and status) are built by Coffer itself and are never
     // passed to `redact_value`, so a secret value can never damage an
     // identifier the caller needs to reach the process.
+    let mut started_launch_generation = None;
     let outcome = if let ActionSpec::Exec {
         long_lived: true, ..
     } = action
@@ -375,14 +376,17 @@ pub async fn use_secret(
             )
             .await
         {
-            Ok(info) => Ok((
-                json!({
-                    "process_id": info.id,
-                    "pid": info.pid,
-                    "status": info.status,
-                }),
-                false,
-            )),
+            Ok(info) => {
+                started_launch_generation = Some(info.launch_generation);
+                Ok((
+                    json!({
+                        "process_id": info.id,
+                        "pid": info.pid,
+                        "status": info.status,
+                    }),
+                    false,
+                ))
+            }
             Err(error) => {
                 tracing::warn!(%error, "long-lived process start failed");
                 Err(crate::actions::ActionFailure {
@@ -432,7 +436,14 @@ pub async fn use_secret(
             if audit_outcome.is_err() {
                 if let Some(process_id) = result.get("process_id").and_then(|value| value.as_str())
                 {
-                    let _ = state.processes.stop(&agent_name, process_id).await;
+                    let _ = state
+                        .processes
+                        .stop_if_launch_generation(
+                            &agent_name,
+                            process_id,
+                            started_launch_generation.unwrap_or(0),
+                        )
+                        .await;
                 }
             }
             audit_outcome?;
@@ -548,13 +559,19 @@ pub async fn process_restart(
         .action_identity(&agent_name, &id)
         .await
         .map_err(|_| ApiError::not_found())?;
-    // Re-check the current policy: a removed action must not relaunch, even
-    // if the agent's token is still valid.
-    let permitted = agent
+    // Re-check the current policy: a removed or changed action must not
+    // relaunch with the saved definition, even if the agent's token is still
+    // valid.
+    let saved_action = state
+        .processes
+        .action_spec(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    let current_action = agent
         .secrets
         .get(&secret_name)
-        .and_then(|spec| spec.actions.get(&action_name))
-        .is_some();
+        .and_then(|spec| spec.actions.get(&action_name));
+    let permitted = current_action == Some(&saved_action);
     if !permitted {
         audit_or_fail(
             &config,
@@ -588,6 +605,7 @@ pub async fn process_restart(
     let started = Instant::now();
     match state.processes.restart(&agent_name, &id).await {
         Ok(info) => {
+            let launch_generation = info.launch_generation;
             let outcome = audit_or_fail(
                 &config,
                 json!({
@@ -602,8 +620,12 @@ pub async fn process_restart(
             )
             .await;
             if outcome.is_err() {
-                // Do not leave a replacement running without an outcome record.
-                let _ = state.processes.stop(&agent_name, &id).await;
+                // Do not leave a replacement running without an outcome record,
+                // but only stop the replacement this request started.
+                let _ = state
+                    .processes
+                    .stop_if_launch_generation(&agent_name, &id, launch_generation)
+                    .await;
                 outcome?;
             }
             Ok(Json(serde_json::json!({ "ok": true, "process": info })))
