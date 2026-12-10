@@ -637,3 +637,59 @@ async fn logs_stream_catchup_and_redaction() {
         .send()
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_stream_client_drop_no_panic() {
+    let mock = start_mock_openbao().await;
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let config_path = write_config(dir.path(), mock, port);
+    let broker = start_broker(&config_path, port).await;
+    let client = reqwest::Client::new();
+    let base = &broker.base;
+    let pid = start_process(&client, base, "chatty").await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Open the stream, read a little, then drop the client mid-stream.
+    {
+        let resp = client
+            .get(format!("{base}/v1/processes/{pid}/logs/stream"))
+            .bearer_auth(AGENT_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        use futures_util::StreamExt;
+        let mut stream = resp.bytes_stream();
+        // Read at least one chunk, then drop.
+        let _ = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+    } // drop here
+
+    // Give the broker a moment to notice the disconnect.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Broker must still be healthy (no panic).
+    let healthy = client
+        .get(format!("{base}/v1/health"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    assert!(healthy, "broker unhealthy after client drop");
+
+    // And /logs still works (no leaked/broken state).
+    let resp = client
+        .get(format!("{base}/v1/processes/{pid}/logs"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let _ = client
+        .post(format!("{base}/v1/processes/{pid}/stop"))
+        .bearer_auth(AGENT_TOKEN)
+        .send()
+        .await;
+}
