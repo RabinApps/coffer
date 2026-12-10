@@ -1,16 +1,23 @@
 use crate::config::{validate_env_entries, ActionSpec, EnvEntry, ProcessLimits};
+use crate::redact::Redactor;
 use crate::render::{render, Encoding};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
+
+/// Maximum number of lines kept in a process output ring buffer.
+const OUTPUT_BUFFER_LINES: usize = 500;
+/// Maximum bytes accumulated for a single line before it is flushed.
+const MAX_OUTPUT_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessInfo {
@@ -58,6 +65,10 @@ struct ProcessRecord {
     monitor_active: bool,
     limits: ProcessLimits,
     child: Arc<Mutex<Option<Child>>>,
+    /// Bounded ring buffer of redacted stdout/stderr lines.
+    output: Arc<Mutex<VecDeque<String>>>,
+    /// Redactor built from the secret fields of this process.
+    redactor: Arc<Redactor>,
 }
 
 #[derive(Debug)]
@@ -288,6 +299,8 @@ impl ProcessManager {
                 return Err(RestartError::ProcessLimitReached.into());
             }
             let placeholder_child = Arc::new(Mutex::new(None));
+            let output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_BUFFER_LINES)));
+            let redactor = Arc::new(Redactor::from_fields(&fields));
             let record = ProcessRecord {
                 id: id.clone(),
                 agent: agent.to_string(),
@@ -310,11 +323,28 @@ impl ProcessManager {
                 monitor_active: false,
                 limits,
                 child: placeholder_child,
+                output: output.clone(),
+                redactor: redactor.clone(),
             };
             guard.insert(id.clone(), record);
         }
 
-        let child = match spawn_long_lived(&action, &fields, &params, limits).await {
+        // Fetch the output buffer and redactor stored in the placeholder record.
+        let (start_output, start_redactor) = {
+            let guard = self.inner.records.lock().await;
+            let record = guard.get(&id).unwrap();
+            (record.output.clone(), record.redactor.clone())
+        };
+        let mut child = match spawn_long_lived(
+            &action,
+            &fields,
+            &params,
+            limits,
+            start_output,
+            start_redactor,
+        )
+        .await
+        {
             Ok(child) => child,
             Err(error) => {
                 self.inner.records.lock().await.remove(&id);
@@ -329,6 +359,8 @@ impl ProcessManager {
             }
         };
 
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(Some(child)));
 
         {
@@ -355,6 +387,26 @@ impl ProcessManager {
             }
         }
         self.persist_pid(pid, pid).await;
+
+        // Capture redacted stdout/stderr into the process ring buffer.
+        {
+            let guard = self.inner.records.lock().await;
+            if let Some(record) = guard.get(&id) {
+                let output = record.output.clone();
+                let redactor = record.redactor.clone();
+                if let Some(stdout) = child_stdout {
+                    tokio::spawn(capture_output(
+                        stdout,
+                        "stdout",
+                        output.clone(),
+                        redactor.clone(),
+                    ));
+                }
+                if let Some(stderr) = child_stderr {
+                    tokio::spawn(capture_output(stderr, "stderr", output, redactor));
+                }
+            }
+        }
 
         if action_max_restarts > 0 {
             self.spawn_monitor(agent.to_string(), id.clone());
@@ -546,7 +598,18 @@ impl ProcessManager {
         kill_owned_process_group(old_process_group).await;
         self.remove_pid(old_pid).await;
 
-        let child = match spawn_long_lived(&action, &fields, &params, record_limits).await {
+        let restart_output = Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_BUFFER_LINES)));
+        let restart_redactor = Arc::new(Redactor::from_fields(&fields));
+        let mut child = match spawn_long_lived(
+            &action,
+            &fields,
+            &params,
+            record_limits,
+            restart_output.clone(),
+            restart_redactor.clone(),
+        )
+        .await
+        {
             Ok(child) => child,
             Err(error) => {
                 let mut guard = self.inner.records.lock().await;
@@ -563,6 +626,8 @@ impl ProcessManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let restart_stdout = child.stdout.take();
+        let restart_stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(Some(child)));
 
         let mut committed_launch_generation = 0;
@@ -578,6 +643,8 @@ impl ProcessManager {
                     record.exit_code = None;
                     record.started_at_unix = started_at_unix;
                     record.child = child.clone();
+                    record.output = restart_output.clone();
+                    record.redactor = restart_redactor.clone();
                     record.launch_generation = record.launch_generation.wrapping_add(1);
                     committed_launch_generation = record.launch_generation;
                     true
@@ -595,6 +662,18 @@ impl ProcessManager {
             return Err(RestartError::Stopped.into());
         }
         self.persist_pid(new_pid, new_pid).await;
+
+        // Capture redacted stdout/stderr into the process ring buffer.
+        if let Some(stdout) = restart_stdout {
+            let output = restart_output.clone();
+            let redactor = restart_redactor.clone();
+            tokio::spawn(capture_output(stdout, "stdout", output, redactor));
+        }
+        if let Some(stderr) = restart_stderr {
+            let output = restart_output.clone();
+            let redactor = restart_redactor.clone();
+            tokio::spawn(capture_output(stderr, "stderr", output, redactor));
+        }
 
         let should_spawn_monitor = {
             let guard = self.inner.records.lock().await;
@@ -647,6 +726,19 @@ impl ProcessManager {
     pub async fn ready(&self, agent: &str, id: &str) -> Result<bool> {
         let info = self.status(agent, id).await?;
         Ok(info.status == "running")
+    }
+
+    /// Return the bounded, redacted output ring buffer for a process.
+    pub async fn logs(&self, agent: &str, id: &str) -> Result<Vec<String>> {
+        let guard = self.inner.records.lock().await;
+        let record = guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown process"))?;
+        if record.agent != agent {
+            bail!("process not owned by this agent");
+        }
+        let output = record.output.lock().await;
+        Ok(output.iter().cloned().collect())
     }
 
     pub async fn effective_restart_backoff(&self, id: &str) -> Option<Duration> {
@@ -951,6 +1043,8 @@ async fn spawn_long_lived(
     fields: &BTreeMap<String, serde_json::Value>,
     params: &BTreeMap<String, serde_json::Value>,
     limits: ProcessLimits,
+    output: Arc<Mutex<VecDeque<String>>>,
+    redactor: Arc<Redactor>,
 ) -> Result<tokio::process::Child> {
     let ActionSpec::Exec {
         command,
@@ -999,8 +1093,8 @@ async fn spawn_long_lived(
     cmd.env("LANG", "en_US.UTF-8");
     cmd.envs(env_entries);
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1032,6 +1126,25 @@ async fn spawn_long_lived(
     let mut child = cmd.spawn().context("spawn long-lived process")?;
     let pid = child.id();
 
+    // Drain stdout/stderr into the ring buffer while the process runs. Taking
+    // the handles here also keeps the pipes from filling during startup.
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(capture_output(
+            stdout,
+            "stdout",
+            output.clone(),
+            redactor.clone(),
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(capture_output(
+            stderr,
+            "stderr",
+            output.clone(),
+            redactor.clone(),
+        ));
+    }
+
     let wait_for = Duration::from_millis(limits.startup_timeout_ms);
     let deadline = Instant::now() + wait_for;
     loop {
@@ -1060,6 +1173,57 @@ async fn spawn_long_lived(
     }
 
     Ok(child)
+}
+
+/// Read a child stream until EOF, redacting each completed line and storing
+/// it in the bounded output ring buffer.
+async fn capture_output<R>(
+    mut reader: R,
+    stream: &'static str,
+    output: Arc<Mutex<VecDeque<String>>>,
+    redactor: Arc<Redactor>,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = [0u8; 4096];
+    let mut pending = String::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    let redacted = redactor.redact(&pending);
+                    push_output(&output, format!("[{stream}] {redacted}"));
+                }
+                break;
+            }
+            Ok(n) => {
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                while let Some(idx) = pending.find('\n') {
+                    let line = pending[..idx].to_string();
+                    pending = pending[idx + 1..].to_string();
+                    let redacted = redactor.redact(&line);
+                    push_output(&output, format!("[{stream}] {redacted}"));
+                }
+                if pending.len() > MAX_OUTPUT_LINE_BYTES {
+                    let line = std::mem::take(&mut pending);
+                    let redacted = redactor.redact(&line);
+                    push_output(&output, format!("[{stream}] {redacted}"));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn push_output(output: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    // Best-effort: if the lock is held, drop the line rather than block the
+    // reader. Output capture is best-effort debugging data.
+    if let Ok(mut guard) = output.try_lock() {
+        if guard.len() >= OUTPUT_BUFFER_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
 }
 
 #[cfg(test)]

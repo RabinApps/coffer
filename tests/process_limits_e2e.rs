@@ -175,7 +175,7 @@ async fn per_agent_process_count_limit() {
         .send()
         .await
         .unwrap();
-    assert_eq!(second.status(), reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(second.status(), reqwest::StatusCode::CONFLICT);
 }
 
 #[tokio::test]

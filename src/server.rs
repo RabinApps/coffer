@@ -532,6 +532,26 @@ pub async fn process_ready(
     Ok(Json(serde_json::json!({ "ok": true, "ready": ready })))
 }
 
+pub async fn process_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config.get().map_err(|_| ApiError::internal())?;
+    let Some((agent_name, _)) = authenticate(&config, &headers) else {
+        return Err(
+            refuse_unauthenticated(&config, "/v1/processes/{id}/logs", &headers, peer.0).await,
+        );
+    };
+    let lines = state
+        .processes
+        .logs(&agent_name, &id)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(Json(serde_json::json!({ "ok": true, "lines": lines })))
+}
+
 pub async fn process_stop(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -730,6 +750,7 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
         .route("/v1/use", post(use_secret))
         .route("/v1/processes/{id}", get(process_status))
         .route("/v1/processes/{id}/ready", get(process_ready))
+        .route("/v1/processes/{id}/logs", get(process_logs))
         .route("/v1/processes/{id}/stop", post(process_stop))
         .route("/v1/processes/{id}/restart", post(process_restart))
         .route("/v1/token/renew", post(renew))

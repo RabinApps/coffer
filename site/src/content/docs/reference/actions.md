@@ -87,6 +87,7 @@ the same agent token:
 
 - `GET /v1/processes/{id}` for status
 - `GET /v1/processes/{id}/ready` for readiness
+- `GET /v1/processes/{id}/logs` for the redacted stdout/stderr ring buffer
 - `POST /v1/processes/{id}/restart` to restart
 - `POST /v1/processes/{id}/stop` to stop
 
