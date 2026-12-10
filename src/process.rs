@@ -50,6 +50,7 @@ struct ProcessRecord {
     /// during the spawn wins.
     stop_generation: u64,
     launch_generation: u64,
+    monitor_active: bool,
     limits: ProcessLimits,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -85,6 +86,16 @@ impl std::fmt::Display for RestartError {
 }
 
 impl std::error::Error for RestartError {}
+
+struct InFlightGuard {
+    inner: Arc<ProcessManagerInner>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct ProcessManager {
@@ -188,21 +199,22 @@ impl ProcessManager {
         secret_name: &str,
         action_name: &str,
     ) -> Result<ProcessInfo> {
-        // Count in-flight starts so shutdown can wait for their children.
+        // Count in-flight starts so shutdown can wait for their children. A
+        // drop guard keeps the counter correct if this future is cancelled.
         self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
-        let result = self
-            .start_inner(
-                agent,
-                action,
-                fields,
-                params,
-                limits,
-                secret_name,
-                action_name,
-            )
-            .await;
-        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
-        result
+        let _in_flight = InFlightGuard {
+            inner: self.inner.clone(),
+        };
+        self.start_inner(
+            agent,
+            action,
+            fields,
+            params,
+            limits,
+            secret_name,
+            action_name,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,6 +291,7 @@ impl ProcessManager {
                 last_restart: None,
                 stop_generation: 0,
                 launch_generation: 0,
+                monitor_active: false,
                 limits,
                 child: placeholder_child,
             };
@@ -327,59 +340,7 @@ impl ProcessManager {
         self.persist_pid(pid).await;
 
         if action_max_restarts > 0 {
-            let manager = self.clone();
-            let monitor_id = id.clone();
-            let monitor_agent = agent.to_string();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let status = match manager.status(&monitor_agent, &monitor_id).await {
-                        Ok(value) => value,
-                        Err(_) => break,
-                    };
-                    if status.status == "stopped" || status.status == "failed" {
-                        break;
-                    }
-                    if status.status == "exited" {
-                        let backoff = manager
-                            .effective_restart_backoff(&monitor_id)
-                            .await
-                            .unwrap_or(action_restart_backoff);
-                        tokio::time::sleep(backoff).await;
-                        // Re-check after the backoff: a stop or a manual restart
-                        // may have changed the process while we slept.
-                        let status = match manager.status(&monitor_agent, &monitor_id).await {
-                            Ok(value) => value,
-                            Err(_) => break,
-                        };
-                        if status.status == "stopped" || status.status == "failed" {
-                            break;
-                        }
-                        if status.status != "exited" {
-                            continue;
-                        }
-                        match manager.auto_restart(&monitor_agent, &monitor_id).await {
-                            Ok(_) => {}
-                            Err(error) => {
-                                // A manual restart, a stop, or a capacity
-                                // refusal can win during the backoff sleep.
-                                // Re-check those instead of marking a live or
-                                // stopped process failed.
-                                let retry = matches!(
-                                    error.downcast_ref::<RestartError>(),
-                                    Some(RestartError::Busy)
-                                        | Some(RestartError::NotExited)
-                                        | Some(RestartError::BackoffNotElapsed { .. })
-                                        | Some(RestartError::ProcessLimitReached)
-                                );
-                                if !retry {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            self.spawn_monitor(agent.to_string(), id.clone());
         }
 
         let launch_generation = self
@@ -474,11 +435,13 @@ impl ProcessManager {
 
     async fn restart_inner(&self, agent: &str, id: &str, automatic: bool) -> Result<ProcessInfo> {
         // Count in-flight restarts too, so shutdown waits for a replacement
-        // that is still in its startup window.
+        // that is still in its startup window. A drop guard keeps the counter
+        // correct if this future is cancelled.
         self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
-        let result = self.restart_body(agent, id, automatic).await;
-        self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
-        result
+        let _in_flight = InFlightGuard {
+            inner: self.inner.clone(),
+        };
+        self.restart_body(agent, id, automatic).await
     }
 
     async fn restart_body(&self, agent: &str, id: &str, automatic: bool) -> Result<ProcessInfo> {
@@ -608,6 +571,17 @@ impl ProcessManager {
         }
         self.persist_pid(new_pid).await;
 
+        let should_spawn_monitor = {
+            let guard = self.inner.records.lock().await;
+            guard
+                .get(id)
+                .map(|record| record.max_restarts > 0 && !record.monitor_active)
+                .unwrap_or(false)
+        };
+        if should_spawn_monitor {
+            self.spawn_monitor(agent.to_string(), id.to_string());
+        }
+
         Ok(ProcessInfo {
             id: id.to_string(),
             pid: new_pid,
@@ -692,6 +666,65 @@ impl ProcessManager {
             bail!("process not owned by this agent");
         }
         Ok((record.secret_name.clone(), record.action_name.clone()))
+    }
+
+    async fn set_monitor_active(&self, agent: &str, id: &str, active: bool) {
+        let mut guard = self.inner.records.lock().await;
+        if let Some(record) = guard.get_mut(id) {
+            if record.agent == agent {
+                record.monitor_active = active;
+            }
+        }
+    }
+
+    fn spawn_monitor(&self, agent: String, id: String) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let _ = manager.set_monitor_active(&agent, &id, true).await;
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let status = match manager.status(&agent, &id).await {
+                    Ok(value) => value,
+                    Err(_) => break,
+                };
+                if status.status == "stopped" || status.status == "failed" {
+                    break;
+                }
+                if status.status == "exited" {
+                    let backoff = manager
+                        .effective_restart_backoff(&id)
+                        .await
+                        .unwrap_or(Duration::from_secs(1));
+                    tokio::time::sleep(backoff).await;
+                    let status = match manager.status(&agent, &id).await {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    };
+                    if status.status == "stopped" || status.status == "failed" {
+                        break;
+                    }
+                    if status.status != "exited" {
+                        continue;
+                    }
+                    match manager.auto_restart(&agent, &id).await {
+                        Ok(_) => {}
+                        Err(error) => {
+                            let retry = matches!(
+                                error.downcast_ref::<RestartError>(),
+                                Some(RestartError::Busy)
+                                    | Some(RestartError::NotExited)
+                                    | Some(RestartError::BackoffNotElapsed { .. })
+                                    | Some(RestartError::ProcessLimitReached)
+                            );
+                            if !retry {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = manager.set_monitor_active(&agent, &id, false).await;
+        });
     }
 
     /// The saved action definition a process was started from. The API uses it
@@ -841,7 +874,10 @@ async fn kill_process_group(pid: u32) {
         // Only signal a group this pid leads. A reused pid that is not a group
         // leader is skipped, so we never signal the broker's or runner's group.
         let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
-        if pgid != pid as libc::pid_t {
+        // If the leader has already exited, getpgid fails with ESRCH but the
+        // process group it led may still contain workers. Keep the group target
+        // in that case; only skip a group that clearly belongs to someone else.
+        if pgid >= 0 && pgid != pid as libc::pid_t {
             return;
         }
         unsafe {
@@ -941,6 +977,7 @@ async fn spawn_long_lived(
     }
 
     let mut child = cmd.spawn().context("spawn long-lived process")?;
+    let pid = child.id();
 
     let wait_for = Duration::from_millis(limits.startup_timeout_ms);
     let deadline = Instant::now() + wait_for;
@@ -948,6 +985,9 @@ async fn spawn_long_lived(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let _ = child.kill().await;
+                if let Some(pid) = pid {
+                    kill_process_group(pid).await;
+                }
                 bail!("process exited during startup: {status}");
             }
             Ok(None) => {
@@ -958,6 +998,9 @@ async fn spawn_long_lived(
             }
             Err(error) => {
                 let _ = child.kill().await;
+                if let Some(pid) = pid {
+                    kill_process_group(pid).await;
+                }
                 return Err(error.into());
             }
         }
