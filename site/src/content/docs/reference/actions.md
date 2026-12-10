@@ -88,6 +88,7 @@ the same agent token:
 - `GET /v1/processes/{id}` for status
 - `GET /v1/processes/{id}/ready` for readiness
 - `GET /v1/processes/{id}/logs` for the redacted stdout/stderr ring buffer
+- `GET /v1/processes/{id}/logs/stream` to tail the same buffer over Server-Sent Events (SSE); it replays the current buffer on connect, then streams new lines as they arrive
 - `POST /v1/processes/{id}/restart` to restart
 - `POST /v1/processes/{id}/stop` to stop
 
