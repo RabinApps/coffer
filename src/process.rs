@@ -517,32 +517,25 @@ impl ProcessManager {
         // Reserve the restart before spawning: the status and counters reject
         // a second concurrent restart, and the generation detects a stop that
         // arrives during the spawn.
-        let (
-            old_pid,
-            old_process_group,
-            old_child,
-            action,
-            fields,
-            params,
-            record_limits,
-            generation,
-        ) = {
+        let (cleanup, spawn) = {
             let record = guard.get_mut(id).ok_or(RestartError::NotFound)?;
             let generation = record.stop_generation;
             record.status = "restarting".to_string();
             record.restart_count += 1;
             record.last_restart = Some(Instant::now());
             (
-                record.pid,
-                record.process_group,
-                record.child.clone(),
-                record.action.clone(),
-                record.fields.clone(),
-                record.params.clone(),
-                record.limits,
-                generation,
+                (record.pid, record.process_group, record.child.clone()),
+                (
+                    record.action.clone(),
+                    record.fields.clone(),
+                    record.params.clone(),
+                    record.limits,
+                    generation,
+                ),
             )
         };
+        let (old_pid, old_process_group, old_child) = cleanup;
+        let (action, fields, params, record_limits, generation) = spawn;
         drop(guard);
 
         // Stop the old child before the replacement starts.
