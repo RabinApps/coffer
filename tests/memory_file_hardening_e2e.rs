@@ -174,6 +174,16 @@ async fn group_and_world_readable_config_is_accepted() {
     set_mode(&config_path, 0o644);
 
     let _server = start_server(&config_path, port).await;
+
+    // A readable config is still usable for requests.
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let response = client
+        .get(format!("{base}/v1/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
 }
 
 // ---------- Created files ----------

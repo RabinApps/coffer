@@ -246,7 +246,7 @@ async fn expired_certificate_is_refused() {
         .expect_err("expired certificate must be refused");
     let message = error.to_string().to_lowercase();
     assert!(
-        message.contains("expired") || message.contains("invalid peer certificate"),
+        message.contains("certificate expired"),
         "unexpected error: {message}"
     );
     assert!(
@@ -270,7 +270,7 @@ async fn wrong_host_name_is_refused() {
         .expect_err("certificate for another host must be refused");
     let message = error.to_string().to_lowercase();
     assert!(
-        message.contains("not valid for name") || message.contains("certificate"),
+        message.contains("not valid for name"),
         "unexpected error: {message}"
     );
     assert!(
@@ -299,7 +299,7 @@ async fn untrusted_ca_is_refused() {
         .expect_err("client that trusts another CA must be refused");
     let message = error.to_string().to_lowercase();
     assert!(
-        message.contains("unknown issuer") || message.contains("invalid peer certificate"),
+        message.contains("badsignature") || message.contains("unknown issuer"),
         "unexpected error: {message}"
     );
 
@@ -319,11 +319,14 @@ async fn plain_http_to_tls_port_fails_safely() {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     await_https(&mut server, addr, hybrid_client(&fixture)).await;
 
-    if let Ok(response) = plain_health(addr).await {
+    let plain_result = plain_health(addr).await;
+    if let Ok(response) = &plain_result {
         assert!(
             !response.starts_with("HTTP/1.1 200"),
             "plain HTTP must not succeed on the TLS port: {response}"
         );
+    } else {
+        // A refused connection is also a safe outcome on a TLS-only port.
     }
 
     let response = https_health(addr, hybrid_client(&fixture))

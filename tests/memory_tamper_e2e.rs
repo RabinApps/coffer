@@ -240,16 +240,8 @@ async fn tamper_and_expect_fail(part: Part) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ciphertext_tamper_fails_closed() {
-    tamper_and_expect_fail(Part::Ciphertext).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nonce_tamper_fails_closed() {
-    tamper_and_expect_fail(Part::Nonce).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tag_tamper_fails_closed() {
-    tamper_and_expect_fail(Part::Tag).await;
+async fn tampered_envelope_fails_closed() {
+    for part in [Part::Ciphertext, Part::Nonce, Part::Tag] {
+        tamper_and_expect_fail(part).await;
+    }
 }

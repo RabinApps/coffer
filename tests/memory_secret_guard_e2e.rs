@@ -120,6 +120,16 @@ async fn assert_refused(
     }
 }
 
+/// Recursively checks whether any string field in a JSON value equals `secret`.
+fn audit_value_equals(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) => text == secret,
+        Value::Array(items) => items.iter().any(|item| audit_value_equals(item, secret)),
+        Value::Object(map) => map.values().any(|item| audit_value_equals(item, secret)),
+        _ => false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_secrets_refused_without_leaking() {
     let dir = TempDir::new().unwrap();
@@ -181,6 +191,14 @@ async fn encoded_secrets_refused_without_leaking() {
         hex_assignment.as_str(),
     ] {
         assert!(!audit.contains(secret), "audit log leaked {secret}");
+        for line in audit.lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                assert!(
+                    !audit_value_equals(&value, secret),
+                    "audit field equals secret {secret}: {line}"
+                );
+            }
+        }
     }
 }
 
@@ -348,9 +366,12 @@ async fn benign_lookalikes_accepted() {
     ];
 
     for (index, (label, value)) in cases.into_iter().enumerate() {
-        let (status, body) = save(&client, &base, &format!("ok-{index}"), value).await;
+        let key = format!("ok-{index}");
+        let (status, body) = save(&client, &base, &key, value.clone()).await;
         assert_eq!(status, reqwest::StatusCode::OK, "{label}: {body}");
         assert_eq!(body["ok"], true, "{label}: {body}");
+        assert_eq!(body["memory"]["key"], key, "{label}: {body}");
+        assert_eq!(body["memory"]["value"], value, "{label}: {body}");
     }
 
     let list = client

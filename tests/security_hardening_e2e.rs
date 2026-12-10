@@ -491,8 +491,9 @@ async fn revoked_agent_is_refused_over_http() {
     std::fs::write(&paths.config, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     let (status, _) = list_memories(&client, &base, TOKEN, &[("namespace", "default")]).await;
-    assert!(
-        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
         "revoked token listed memories: {status}"
     );
     let (status, _) = post_memory(
@@ -502,13 +503,15 @@ async fn revoked_agent_is_refused_over_http() {
         &json!({ "kind": "note", "key": "after", "value": { "text": "still here" } }),
     )
     .await;
-    assert!(
-        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
         "revoked token saved a memory: {status}"
     );
     let (status, _) = get_memory(&client, &base, TOKEN, &id).await;
-    assert!(
-        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
         "revoked token read a memory: {status}"
     );
 
