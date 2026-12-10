@@ -40,7 +40,8 @@ pub(super) async fn capture_output<R>(
                         &output_total,
                         &output_tx,
                         format!("[{stream}] {redacted}"),
-                    );
+                    )
+                    .await;
                 }
                 break;
             }
@@ -56,7 +57,8 @@ pub(super) async fn capture_output<R>(
                         &output_total,
                         &output_tx,
                         format!("[{stream}] {redacted}"),
-                    );
+                    )
+                    .await;
                 }
                 // Flush a chunk only when enough bytes have accumulated, keeping
                 // `overlap` bytes behind so secrets crossing the boundary stay
@@ -71,7 +73,8 @@ pub(super) async fn capture_output<R>(
                         &output_total,
                         &output_tx,
                         format!("[{stream}] {redacted}"),
-                    );
+                    )
+                    .await;
                 }
             }
             Err(_) => break,
@@ -79,23 +82,20 @@ pub(super) async fn capture_output<R>(
     }
 }
 
-pub(super) fn push_output(
+pub(super) async fn push_output(
     output: &Arc<Mutex<VecDeque<String>>>,
     output_total: &Arc<AtomicUsize>,
     output_tx: &tokio::sync::broadcast::Sender<(usize, String)>,
     line: String,
 ) {
-    // Best-effort: if the lock is held, drop the line rather than block the
-    // reader. Output capture is best-effort debugging data.
-    let idx = if let Ok(mut guard) = output.try_lock() {
+    let idx = {
+        let mut guard = output.lock().await;
         if guard.len() >= OUTPUT_BUFFER_LINES {
             guard.pop_front();
         }
         guard.push_back(line.clone());
         // Increment the counter while holding the buffer lock so readers that
         // snapshot under the same lock see a consistent (buffer, total) pair.
-        output_total.fetch_add(1, Ordering::SeqCst)
-    } else {
         output_total.fetch_add(1, Ordering::SeqCst)
     };
     let _ = output_tx.send((idx, line));

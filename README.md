@@ -435,6 +435,8 @@ processes running as the same local user.
 | `POST` | `/v1/use` | agent | Execute an action. |
 | `GET` | `/v1/processes/{id}` | agent | Status of a long-lived process. |
 | `GET` | `/v1/processes/{id}/ready` | agent | Readiness of a long-lived process. |
+| `GET` | `/v1/processes/{id}/logs` | agent | Redacted output ring buffer for a long-lived process. |
+| `GET` | `/v1/processes/{id}/logs/stream` | agent | Tail process output over Server-Sent Events. |
 | `POST` | `/v1/processes/{id}/restart` | agent | Restart a long-lived process. |
 | `POST` | `/v1/processes/{id}/stop` | agent | Stop a long-lived process. |
 | `POST` | `/v1/token/renew` | agent | Renew Coffer's OpenBao token. |

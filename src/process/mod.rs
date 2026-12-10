@@ -8,7 +8,7 @@ mod output;
 use crate::config::{ActionSpec, ProcessLimits};
 use crate::redact::Redactor;
 use anyhow::{bail, Result};
-use output::{capture_output, OUTPUT_BUFFER_LINES};
+use output::OUTPUT_BUFFER_LINES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
@@ -349,7 +349,7 @@ impl ProcessManager {
                 record.redactor.clone(),
             )
         };
-        let mut child = match spawn_long_lived(
+        let child = match spawn_long_lived(
             &action,
             &fields,
             &params,
@@ -375,8 +375,6 @@ impl ProcessManager {
             }
         };
 
-        let child_stdout = child.stdout.take();
-        let child_stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(Some(child)));
 
         {
@@ -403,37 +401,6 @@ impl ProcessManager {
             }
         }
         self.persist_pid(pid, pid).await;
-
-        // Capture redacted stdout/stderr into the process ring buffer.
-        {
-            let guard = self.inner.records.lock().await;
-            if let Some(record) = guard.get(&id) {
-                let output = record.output.clone();
-                let output_total = record.output_total.clone();
-                let output_tx = record.output_tx.clone();
-                let redactor = record.redactor.clone();
-                if let Some(stdout) = child_stdout {
-                    tokio::spawn(capture_output(
-                        stdout,
-                        "stdout",
-                        output.clone(),
-                        output_total.clone(),
-                        output_tx.clone(),
-                        redactor.clone(),
-                    ));
-                }
-                if let Some(stderr) = child_stderr {
-                    tokio::spawn(capture_output(
-                        stderr,
-                        "stderr",
-                        output,
-                        output_total,
-                        output_tx,
-                        redactor,
-                    ));
-                }
-            }
-        }
 
         if action_max_restarts > 0 {
             self.spawn_monitor(agent.to_string(), id.clone());
@@ -629,7 +596,7 @@ impl ProcessManager {
         let restart_output_total = Arc::new(AtomicUsize::new(0));
         let (restart_output_tx, _) = tokio::sync::broadcast::channel(1024);
         let restart_redactor = Arc::new(Redactor::from_fields(&fields));
-        let mut child = match spawn_long_lived(
+        let child = match spawn_long_lived(
             &action,
             &fields,
             &params,
@@ -657,8 +624,6 @@ impl ProcessManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let restart_stdout = child.stdout.take();
-        let restart_stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(Some(child)));
 
         let mut committed_launch_generation = 0;
@@ -695,36 +660,6 @@ impl ProcessManager {
             return Err(RestartError::Stopped.into());
         }
         self.persist_pid(new_pid, new_pid).await;
-
-        // Capture redacted stdout/stderr into the process ring buffer.
-        if let Some(stdout) = restart_stdout {
-            let output = restart_output.clone();
-            let output_total = restart_output_total.clone();
-            let output_tx = restart_output_tx.clone();
-            let redactor = restart_redactor.clone();
-            tokio::spawn(capture_output(
-                stdout,
-                "stdout",
-                output,
-                output_total,
-                output_tx,
-                redactor,
-            ));
-        }
-        if let Some(stderr) = restart_stderr {
-            let output = restart_output.clone();
-            let output_total = restart_output_total.clone();
-            let output_tx = restart_output_tx.clone();
-            let redactor = restart_redactor.clone();
-            tokio::spawn(capture_output(
-                stderr,
-                "stderr",
-                output,
-                output_total,
-                output_tx,
-                redactor,
-            ));
-        }
 
         let should_spawn_monitor = {
             let guard = self.inner.records.lock().await;

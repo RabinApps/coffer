@@ -9,7 +9,7 @@ This file tells an AI coding agent how to work in this repository.
 - Default binary: `coffer`
 - Companion service: `coffer-memory`
 - Docs site: https://coffer.rabinapps.com
-- Local working tree is now on `main`, which includes the merged PR #18.
+- Release 0.4.0 includes the merged host-trust and long-lived process work.
 
 ## What this project is
 
@@ -33,6 +33,7 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
   - `src/render.rs` - placeholder rendering and URL-origin checks
   - `src/auth.rs` - agent token authentication
   - `src/update.rs` - release check/install
+  - `src/process/` - long-lived process manager, output capture, spawn, and cleanup
   - `src/lib.rs` - crate root
 - `tests/` holds end-to-end tests.
   - `tests/e2e.rs` is the main broker end-to-end suite with a mocked OpenBao.
@@ -76,11 +77,8 @@ Coffer is a small credential broker and encrypted memory store for AI agents.
 
 ## Current open work
 
-- Open issue: **#19** - "Support launching a long-lived child process with
-  secrets injected into its environment"
-  - URL: https://github.com/RabinApps/coffer/issues/19
-  - One open issue right now.
-  - Implementation is in progress on branch feat/issue-19-long-lived-processes.
+- Release 0.4.0 is prepared. Issue #19 (long-lived processes) is implemented;
+  no open release blocker remains.
 
 ## Work boundaries
 

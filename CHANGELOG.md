@@ -65,6 +65,11 @@ Follow these steps in order when upgrading from 0.3.0.
 - `trusted_host` in both configs, and a startup log line that reports the trust
   posture (`host trust posture`) without any token or path.
 - `coffer --openbao-token-stdin` reads Coffer's OpenBao token at startup.
+- Coffer: long-lived `exec` processes for actions marked `long_lived`.
+  `POST /v1/use` returns a process id; `GET /v1/processes/{id}` and `/ready`
+  report status, and `/restart` and `/stop` control it. Each process has a
+  bounded, redacted output ring buffer at `/logs`, and `/logs/stream` tails it
+  over Server-Sent Events. Per-agent process limits apply.
 - `coffer-memory --passphrase-stdin` and `coffer-memory rekey --to-passphrase`.
 - `allow_on_untrusted_host` on an `exec` action.
 - Per-agent process limits (`max_processes`, `cpu_seconds`, `memory_bytes`,

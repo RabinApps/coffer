@@ -13,6 +13,8 @@ sidebar:
 | `GET` | `/v1/secrets` | agent token | List allowed secrets and actions. Metadata only. |
 | `GET` | `/v1/secrets/{name}` | agent token | Metadata for one secret. Never the value. |
 | `POST` | `/v1/use` | agent token | Run an action. |
+| `GET` | `/v1/processes/{id}/logs` | agent token | Redacted output ring buffer for a long-lived process. |
+| `GET` | `/v1/processes/{id}/logs/stream` | agent token | Tail process output over Server-Sent Events. |
 | `POST` | `/v1/token/renew` | agent token | Renew Coffer's OpenBao token. |
 
 `POST /v1/use` body:
