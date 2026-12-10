@@ -389,9 +389,19 @@ pub async fn use_secret(
             }
             Err(error) => {
                 tracing::warn!(%error, "long-lived process start failed");
+                // A per-agent process limit refusal is a 409, not a generic
+                // upstream error, so the agent can tell the two apart.
+                let kind = if error
+                    .to_string()
+                    .contains("per-agent process limit reached")
+                {
+                    "process_limit"
+                } else {
+                    "process_start"
+                };
                 Err(crate::actions::ActionFailure {
                     forbidden: false,
-                    kind: "process_start",
+                    kind,
                 })
             }
         }
@@ -471,6 +481,8 @@ pub async fn use_secret(
 
             if failure.forbidden {
                 Err(ApiError::forbidden(failure.kind))
+            } else if failure.kind == "process_limit" {
+                Err(ApiError::process_limit_reached())
             } else {
                 // Never relay the underlying error text: URLs can contain
                 // substituted secret values.
