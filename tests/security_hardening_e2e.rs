@@ -483,9 +483,8 @@ async fn revoked_agent_is_refused_over_http() {
 
     let id = save_note(&client, &base, TOKEN, "pre-revocation", "alex wrote this").await;
 
-    // Remove alex from the config. Wait past coarse mtime granularity so the
-    // config store notices the change.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Remove alex from the config. The config store compares file content, so
+    // the rewrite takes effect on the next request without a delay.
     let mut config: Value =
         serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
     config["agents"].as_object_mut().unwrap().remove("alex");
