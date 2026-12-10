@@ -128,6 +128,12 @@ async fn malformed_json_returns_parse_error() {
     send_raw(&mut stdin, b"not json at all\n").await;
     let resp = read_one(&mut stdout).await.unwrap();
     assert_eq!(resp["error"]["code"], -32700);
+    assert_eq!(resp["error"]["message"], "parse error");
+
+    send_raw(&mut stdin, &[0xff, 0xfe, b'\n']).await;
+    let resp = read_one(&mut stdout).await.unwrap();
+    assert_eq!(resp["error"]["code"], -32700);
+    assert_eq!(resp["error"]["message"], "parse error");
 
     // session still alive
     initialize(&mut stdin, &mut stdout).await;
@@ -155,6 +161,10 @@ async fn non_object_json_rejected() {
         send_raw(&mut stdin, body).await;
         let resp = read_one(&mut stdout).await.unwrap();
         assert_eq!(resp["error"]["code"], -32600, "{body:?}");
+        assert_eq!(
+            resp["error"]["message"],
+            "invalid request: expected a JSON object"
+        );
     }
 
     drop(stdin);
@@ -178,6 +188,7 @@ async fn unknown_method_returns_method_not_found() {
     .await;
     let resp = read_one(&mut stdout).await.unwrap();
     assert_eq!(resp["error"]["code"], -32601);
+    assert_eq!(resp["error"]["message"], "method not found");
 
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -242,6 +253,10 @@ async fn tools_call_null_id_rejected() {
     .await;
     let resp = read_one(&mut stdout).await.unwrap();
     assert_eq!(resp["error"]["code"], -32600);
+    assert_eq!(
+        resp["error"]["message"],
+        "invalid request: id must be a string or integer"
+    );
 
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -264,6 +279,10 @@ async fn oversized_line_rejected_session_recovers() {
     send_raw(&mut stdin, &big).await;
     let resp = read_one(&mut stdout).await.unwrap();
     assert_eq!(resp["error"]["code"], -32600);
+    assert_eq!(
+        resp["error"]["message"],
+        "invalid request: line exceeds 256 KiB"
+    );
 
     // session still alive
     initialize(&mut stdin, &mut stdout).await;
@@ -303,7 +322,12 @@ async fn revoked_token_closes_session() {
     )
     .await;
     let resp = read_one(&mut stdout).await.unwrap();
+    assert_eq!(resp["id"], 7);
     assert_eq!(resp["error"]["code"], -32001);
+    assert_eq!(
+        resp["error"]["message"],
+        "agent authentication failed; session closed"
+    );
 
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -315,13 +339,14 @@ async fn revoked_token_closes_session() {
 // ---------- Bad tool arguments ----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_tool_returns_error_result() {
+async fn bad_tool_arguments_rejected() {
     let dir = TempDir::new().unwrap();
     let config_path = write_config(dir.path());
     let (mut child, mut stdin, mut stdout) = spawn_mcp(&config_path).await;
 
     initialize(&mut stdin, &mut stdout).await;
 
+    // unknown tool
     send(
         &mut stdin,
         json!({
@@ -336,22 +361,6 @@ async fn unknown_tool_returns_error_result() {
     assert_eq!(resp["result"]["isError"], true);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("unknown tool"), "{text}");
-
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn save_bad_arguments_rejected() {
-    let dir = TempDir::new().unwrap();
-    let config_path = write_config(dir.path());
-    let (mut child, mut stdin, mut stdout) = spawn_mcp(&config_path).await;
-
-    initialize(&mut stdin, &mut stdout).await;
 
     // missing required fields
     send(
@@ -389,22 +398,6 @@ async fn save_bad_arguments_rejected() {
     .await;
     let resp = read_one(&mut stdout).await.unwrap();
     assert_eq!(resp["result"]["isError"], true);
-
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_forget_and_list_bad_arguments_rejected() {
-    let dir = TempDir::new().unwrap();
-    let config_path = write_config(dir.path());
-    let (mut child, mut stdin, mut stdout) = spawn_mcp(&config_path).await;
-
-    initialize(&mut stdin, &mut stdout).await;
 
     // memory_get missing id
     send(
@@ -453,24 +446,6 @@ async fn get_forget_and_list_bad_arguments_rejected() {
     assert_eq!(resp["result"]["isError"], true);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("limit must be"), "{text}");
-
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_utf8_line_returns_parse_error() {
-    let dir = TempDir::new().unwrap();
-    let config_path = write_config(dir.path());
-    let (mut child, mut stdin, mut stdout) = spawn_mcp(&config_path).await;
-
-    send_raw(&mut stdin, &[0xff, 0xfe, b'\n']).await;
-    let resp = read_one(&mut stdout).await.unwrap();
-    assert_eq!(resp["error"]["code"], -32700);
 
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
